@@ -44,7 +44,7 @@ TrkHitReco :{
    Chi2Clusterer : {
       HitDistance      : 4
       SeedDistance     : 8
-      MinClusterHits   : 1
+      MinClusterHits   : 2
       MaxHitTimeDiff   : 30.0
       MaxCluIterations : 5
       MinActiveHits    : 3
