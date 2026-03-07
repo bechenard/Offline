@@ -1,6 +1,5 @@
-#include "Offline/Compression/fcl/prolog.fcl"
-#include "Offline/CaloMC/fcl/prolog.fcl"
 #include "Offline/CaloReco/fcl/prolog.fcl"
+#include "Offline/CaloMC/fcl/prolog.fcl"
 #include "Offline/CaloCluster/fcl/prolog.fcl"
 
 BEGIN_PROLOG
@@ -23,7 +22,10 @@ CaloNNTrain: {
   diagLevel               : 0
 }
 
+<<<<<<< HEAD
 
+=======
+>>>>>>> 057fa8b1b (part vi)
 CaloDiag : {
   analyzers : {
     CaloNNDiag     : @local::CaloNNDiag
