@@ -10,6 +10,7 @@ CaloNNDiag : {
   caloClusterCollection  : CaloClusterMaker
   caloHitTruth           : CaloHitTruthMatch
   caloClusterTruth       : CaloClusterTruthMatch
+  minCluEnergy           : 10
 }
 
 CaloNNTrain: {
@@ -21,10 +22,6 @@ CaloNNTrain: {
   diagLevel               : 0
 }
 
-<<<<<<< HEAD
-
-=======
->>>>>>> 057fa8b1b (part vi)
 CaloDiag : {
   analyzers : {
     CaloNNDiag     : @local::CaloNNDiag

@@ -250,7 +250,6 @@ TrkPatRec : { @table::TrkPatRec
          @table::TrkPatRec.TimeCalculator
          StrawHitBeta : 1.0
       }
-      saveData : true
    }
    TimeClusterFinderUe : {
       @table::TrkPatRec.TimeClusterFinder
