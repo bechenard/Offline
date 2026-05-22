@@ -176,7 +176,7 @@ TrkPatRec : { @table::TrkPatRec
       CaloClusterChi2         : 3
       CaloClusterRmin         : 380
       NMaxTrkIter             : 3
-      DiagLevel               : 1
+      DiagLevel               : 0
 
       DiagPlugin : {
          tool_type             : "RobustMultiHelixFinderDiag"
