@@ -239,6 +239,12 @@ namespace mu2e {
       // Apply MVA filtering for timeCandidates if needed
       if (filterMVA_) filterMVACluster(chcol,timeCandidates);
 
+// Need to do a better job at flagging duplicate sequences
+// Also make Calo cluster more important and recheck the time peak finding algorithms (start from largest and then decrease)
+// Also remove Diag too now that we have the TimeClusterDumper
+
+// Make the phi split the default, but more conservative
+
 
       //flag duplicated sequences so that we don't save them
       if (!reqphi_) flagDuplicates(chcol,timeCandidates,phiCandidates);
@@ -248,7 +254,6 @@ namespace mu2e {
       tccol.reserve(64);
       if (reqphi_) fillTCcol(phiCandidates,chcol,tccol);
       else         fillTCcol(timeCandidates,chcol,tccol);
-
 
       if (diag_) fillDiag(timeCandidates, chcol, tccol);
   }
@@ -603,7 +608,6 @@ namespace mu2e {
         ++iclu1;
       }
       data_.nhit1_=ih1;
-
 
       int iclu2(0),ih2(0);
       for (const auto& tc : tccol)

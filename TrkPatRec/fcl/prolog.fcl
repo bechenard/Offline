@@ -145,7 +145,7 @@ TrkPatRec : { @table::TrkPatRec
    RobustMultiHelixFinder2 : {
       module_type             : RobustMultiHelixFinder
       ComboHitCollection      : "flagPH"
-      TimeClusterCollection   : "TimeClusterFinder"
+      TimeClusterCollection   : "TimeAndPhiClusterFinder"
       CaloClusterCollection   : "CaloClusterMaker"
       Helicities              : [-1,1]
       MaxEdepHit              : 10.0035
@@ -322,7 +322,7 @@ TrkPatRec : { @table::TrkPatRec
 #  MPR
    MultiHelixFinderDe : {
       @table::TrkPatRec.RobustMultiHelixFinder2
-      TimeClusterCollection  : "TimeClusterFinderDe"
+      TimeClusterCollection  : "TimeAndPhiClusterFinder"
    }
    MultiHelixFinderUe : {
       @table::TrkPatRec.RobustMultiHelixFinder
