@@ -279,7 +279,7 @@ namespace mu2e {
   //---------------------------------------------------------------------------------------------------------------------------
   void RobustMultiHelixFinder::produce(art::Event& event )
   {
-    if (diag_>0) std::cout<<"Event "<<event.id().event()<<std::endl;
+    //if (diag_>0) std::cout<<"Event "<<event.id().event()<<std::endl;
     iev_ = event.id().event();
 
     const auto& tcH = event.getValidHandle(tcToken_);
@@ -319,7 +319,7 @@ namespace mu2e {
 
     if (diag_) {
       fillDiag(helcols,chcol);
-      diagTool_->fillHistograms(&data_);
+      //diagTool_->fillHistograms(&data_);
       if (diag_>2) for (const auto& hel : *helcols[Helicity::poshel]) printHelix(hel);
       if (diag_>2) for (const auto& hel : *helcols[Helicity::neghel]) printHelix(hel);
     }
@@ -371,7 +371,7 @@ namespace mu2e {
     for (const auto& ccalo : cccol)
     {
        if (fabs(ccalo.time() - timeCluster) > ccmaxDT_) continue;
-       auto ccPosTrk = cal_->geomUtil().mu2eToTracker(cal_->geomUtil().diskFFToMu2e(ccalo.diskID(),ccalo.cog3Vector()));
+       auto ccPosTrk = cal_->mu2eToTracker(cal_->diskFFToMu2e(ccalo.diskID(),ccalo.cog3Vector()));
        caloHits.emplace_back(CaloCluHit(ccPosTrk.x(),ccPosTrk.y(),ccPosTrk.z(),ccalo.time(),ccalo.energyDep(),ccXYerr_));
     }
 
@@ -632,7 +632,7 @@ namespace mu2e {
     const auto& caloHit = caloHits[helix.caloIdx_];
 
     float deltaTime = helix.dzdt_*caloHits[helix.caloIdx_].z_ + helix.t0_ - caloHits[helix.caloIdx_].t_;
-    if (fabs( helix.dzdt_) > 1e-3 && fabs(deltaTime)>ccmaxDT_)  return;
+    if (fabs( helix.dzdt_) > 1e-3 && fabs(deltaTime)>ccmaxDT_)  {helix.caloIdx_=MAXCALOHIT; return;}
 
     float phiAtZ = caloHit.z_*helix.dpdz_ + helix.phi0_;
     float s, c;
