@@ -1,8 +1,37 @@
+// RobustMultiHelixFinder: helix finder for the Mu2e tracker.
+//
+// Algorithm
+//   1. Pools. The selected ComboHits are sorted in time and sliding windows (WindowWidth/WindowStride) define the pools of hits.
+//      The windows are searched largest first (a window that holds a whole track is searched before a partial window can take a
+//      piece of it); the hits of a found helix, and the hits of the event that are close to it (MaxChi2Remove), are not offered to later
+//      windows or searches.
+//   2. Seeds. Triplets of hits of a pool define a circle (radius window). The pitch from the triplet must fall in the
+//      pitch window. SeedBudget limits the number of triplets that are tried per pool (strides on the three seed hits).
+//      If the pool has a calorimeter cluster is in time with it, the cluster is used as the third
+//      point of the seed: circles through every pair of hits of the pool and the cluster. The triplet search runs only if no cluster seed
+//      gives an acceptable candidate.
+//   3. Candidate (one per seed). Hits within MaxDRCircle of the circle, cleaning of the hits that disagree with the phi(z) line of the
+//      seed (SelHitRatio), weighted helix fit, recovery of the compatible hits of the pool (MaxChi2Recover), cut on the chi2 across the
+//      wire (MaxChi2Trans), time fit t(z), calorimeter association. A candidate is acceptable (enoughHits) with at least MinStrawHits straw
+//      hits (the calorimeter bonus does not replace them), MinComboHits ComboHits and MinnTotHits straw hits + calorimeter weight; the
+//      test is repeated after each step that changes the hits. The acceptable candidate with most hits (straw hits + CaloClusterWeight if
+//      a calorimeter cluster is associated) wins.
+//   4. Final fit. The parameters of the winner are refitted with the weighted helix fit.
+//
+// Weighted helix fit (fitHelixGN)
+//   The five parameters (centre, radius, phase, dphi/dz) are fitted together to the 2D hit positions. The model point of a hit is
+//   (cx + R cos(phi0 + dpdz z), cy + R sin(phi0 + dpdz z)): its azimuth is fixed by z, and every hit enters with its own 2x2
+//   precision (precise direction: terr, wire direction: werr). The large along-wire error then does not blur the radius.
+//
+// Nothing in the seed selection assumes that the tracks come from the beam axis.
+
 #include "art/Utilities/make_tool.h"
 #include "art/Framework/Principal/Event.h"
 #include "art/Framework/Principal/Handle.h"
 #include "art/Framework/Core/EDProducer.h"
 #include "canvas/Utilities/InputTag.h"
+#include "canvas/Persistency/Common/Ptr.h"
+#include "canvas/Persistency/Provenance/ProductID.h"
 #include "fhiclcpp/types/Atom.h"
 #include "fhiclcpp/types/Sequence.h"
 #include "fhiclcpp/types/Table.h"
@@ -13,6 +42,7 @@
 #include "Offline/Mu2eUtilities/inc/ModuleHistToolBase.hh"
 #include "Offline/RecoDataProducts/inc/CaloCluster.hh"
 #include "Offline/RecoDataProducts/inc/StrawHit.hh"
+#include "Offline/RecoDataProducts/inc/StrawHitFlag.hh"
 #include "Offline/RecoDataProducts/inc/StrawHitPosition.hh"
 #include "Offline/RecoDataProducts/inc/TimeCluster.hh"
 #include "Offline/RecoDataProducts/inc/HelixSeed.hh"
@@ -21,78 +51,168 @@
 #include "Offline/Mu2eUtilities/inc/polySinCos.hh"
 #include "Offline/TrkPatRec/inc/RobustMultiHelixFinder_types.hh"
 
-#include <numeric>
-#include <stdint.h>
+#include "Offline/Mu2eUtilities/inc/HelixTool.hh"
+#include "Offline/TrackerGeom/inc/Tracker.hh"
+
+#include <algorithm>
 #include <cmath>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <memory>
+#include <numeric>
+#include <set>
+#include <stdint.h>
+#include <vector>
+
+
 
 namespace {
 
+  constexpr unsigned NO_CALO    = std::numeric_limits<unsigned int>::max();
+  constexpr unsigned kFitIter   = 3;        // Gauss-Newton steps of the helix fit
+  constexpr float    kTwoPi     = 6.2831f;
+
+
   // ------------------------------------------------------------------
-  // Pre-transformed calorimeter cluster position in tracker frame
-  constexpr unsigned MAXCALOHIT = std::numeric_limits<unsigned int>::max();
+  // Other ancillary structures
+  struct TimeFit  {float dtdz = 0, t0 = 0, dtdzErr = 0, t0Err = 0, chi2 = 0;};
+  struct CaloSeed { unsigned i, j; float cx, cy; };
+  struct WinHit   { float t; unsigned uid, nsh; size_t idx; };
+  struct WinRange { size_t b, e; };
 
+
+  // ------------------------------------------------------------------
+  // Calorimeter cluster position in the tracker frame
   struct CaloCluHit {
-     CaloCluHit(float x, float y, float z, float t, float e, float xyerr) :
-       x_(x),y_(y),z_(z),t_(t),e_(e),xyerr2_(xyerr*xyerr) {}
-
-     float x_,y_,z_,t_,e_,xyerr2_;
+    CaloCluHit(float x, float y, float z, float t, float e, float xyerr, unsigned origIdx) :
+       x_(x),y_(y),z_(z),t_(t),e_(e),xyerr2_(xyerr*xyerr),origIdx_(origIdx) {}
+    float x_,y_,z_,t_,e_,xyerr2_;
+    unsigned origIdx_;
   };
   using CaloCluHits = std::vector<CaloCluHit>;
 
   // ------------------------------------------------------------------
-  // Flat cache of ComboHit fields for vectorization-friendly access.
+  // Flat copy of the ComboHit fields of a pool (structure of arrays), reused between candidates and events
   struct HitFlat {
-    std::vector<float>    x, y, z, t, edep, werr, terr, vdx, vdy, phiC;
-    std::vector<unsigned> uid,nsh;
+    std::vector<float>    x, y, z, t, werr, terr, vdx, vdy, phiC, twei;   // (vdx,vdy): wire direction; terr includes TerrAdd; twei: 1/time variance
+    std::vector<unsigned> uid, nsh;                                       // unique panel, number of straw hits
 
     size_t size() const {return x.size();}
+    void   resize(size_t n) {
+      x.resize(n); y.resize(n); z.resize(n); t.resize(n); werr.resize(n); terr.resize(n); twei.resize(n);
+      vdx.resize(n); vdy.resize(n); phiC.resize(n); uid.resize(n); nsh.resize(n);
+    }
   };
 
   // ------------------------------------------------------------------
-  // Helix candidate structure
+  // Helix candidate: x = x_ + r_ cos(phi0_ + dpdz_ z), y = y_ + r_ sin(phi0_ + dpdz_ z); hits_ are indices into the HitFlat
   struct CandHelix {
-    explicit CandHelix(unsigned ccWeight) :
-      nStrawHits_(0), ccWeight_(ccWeight), caloIdx_(MAXCALOHIT), x_(0), y_(0), r_(0), dpdz_(0), phi0_(0),
-      dzdt_(0), t0_(0), dzdtErr_(0), t0Err_(0), chisq_(9999)
-    {hits_.reserve(32);}
+    explicit CandHelix(unsigned ccWeight) : ccWeight_(ccWeight) {hits_.reserve(32);}
 
-    unsigned nhitsTot()const {return caloIdx_ < MAXCALOHIT ? nStrawHits_+ccWeight_ : nStrawHits_;}
-    float    pOffset() const {return dpdz_ > 0 ? -3.14159f : 3.14159f;}
+    unsigned nComboHits() const {return hits_.size();}
+    unsigned nhitsTot()   const {return caloIdx_ != NO_CALO ? nStrawHits_ + ccWeight_ : nStrawHits_;}
+
+    // most hits (straw hits + calorimeter weight) wins; ties: lower chi2
+    bool betterThan(const CandHelix& o) const {return nhitsTot() > o.nhitsTot() || (nhitsTot() == o.nhitsTot() && chisq_ < o.chisq_);}
 
     void clear() {
       hits_.clear();
       nStrawHits_ = 0;
-      x_ = y_ = r_ = dpdz_ = phi0_ = dzdt_ = t0_ = dzdtErr_ = t0Err_ =0.0f;
-      chisq_ = 9999.0f;
-      caloIdx_ = MAXCALOHIT;
+      x_ = y_ = r_ = dpdz_ = phi0_ = 0.0f;
+      chisq_   = chisqTr_ = 9999.0f;
+      time_    = TimeFit();
+      caloIdx_ = NO_CALO;
     }
 
-    unsigned            nStrawHits_, ccWeight_, caloIdx_;
-    float               x_, y_, r_, dpdz_, phi0_, dzdt_, t0_, dzdtErr_, t0Err_, chisq_;
+    unsigned            nStrawHits_ = 0, ccWeight_, caloIdx_ = NO_CALO;
+    float               x_ = 0, y_ = 0, r_ = 0, dpdz_ = 0, phi0_ = 0, chisq_ = 9999.0f, chisqTr_ = 9999.0f;
+    TimeFit             time_;
     std::vector<size_t> hits_;
   };
 
   // ------------------------------------------------------------------
+  // Weighted straight-line fit y = a x + b
   class LSFitter {
     public:
-      LSFitter() : sn_(0),sx_(0),sx2_(0),sy_(0),sxy_(0){};
-
-      void  add(float x, float y, float w=1.0) {sx_+=x*w; sx2_+=x*x*w; sy_+=y*w; sxy_+=x*y*w; sn_+=w;}
-      void  clear()                            {sn_=sx_=sx2_=sy_=sxy_=0.0;}
-
-      float fa()   {return fabs(sn_*sx2_-sx_*sx_)>1e-6 ? (sn_*sxy_-sx_*sy_) /(sn_*sx2_-sx_*sx_) : 0.0;}
-      float fb()   {return fabs(sn_*sx2_-sx_*sx_)>1e-6 ? (sy_*sx2_-sx_*sxy_)/(sn_*sx2_-sx_*sx_) : 0.0;}
-      float xbar() {return sx_/sn_;}
-
+      void  add(float x, float y, float w) {sx_+=x*w; sx2_+=x*x*w; sy_+=y*w; sxy_+=x*y*w; sn_+=w;}
+      float fa()   const {const float d = sn_*sx2_-sx_*sx_; return std::fabs(d)>1e-6 ? (sn_*sxy_-sx_*sy_)/d  : 0.0f;}
+      float fb()   const {const float d = sn_*sx2_-sx_*sx_; return std::fabs(d)>1e-6 ? (sy_*sx2_-sx_*sxy_)/d : 0.0f;}
+      float xbar() const {return sx_/sn_;}
+      float sumw() const {return sn_;}
     private:
-      float sn_,sx_,sx2_,sy_,sxy_;
+      float sn_ = 0, sx_ = 0, sx2_ = 0, sy_ = 0, sxy_ = 0;
   };
-
 }
 
 
 
 namespace mu2e {
+
+  namespace {
+
+    // chi2 of a hit against a helix
+    struct HitChi2 {
+      float wire = 0;
+      float trans = 0;
+      float total() const {return wire + trans;}
+    };
+
+    // chi2 of the hits of a HitFlat against a helix
+    class HelixChi2 {
+      public:
+        HelixChi2(const CandHelix& h, float resCRad, float resCPerp) : cx_(h.x_), cy_(h.y_), r_(h.r_), dpdz_(h.dpdz_), phi0_(h.phi0_) {
+          const float cradres = resCRad*h.r_, cperpres = resCPerp*h.r_;
+          crad2_  = cradres*cradres;
+          cperp2_ = cperpres*cperpres;
+          maxC2_  = std::max(crad2_, cperp2_);
+        }
+
+        // If chiCut > 0, a hit that cannot reach chi2 <= chiCut gets a huge value without evaluating sin/cos (the gate is exact:
+        // chi2 >= (|hit-centre|-r)^2 / (max(werr^2,terr^2) + max(crad2,cperp2))).
+        HitChi2 operator()(const HitFlat& h, size_t k, float chiCut = 0.0f) const
+        {
+          const float dx = h.x[k] - cx_;
+          const float dy = h.y[k] - cy_;
+          const float r2 = dx*dx + dy*dy;
+          const float werr = h.werr[k], terr = h.terr[k];
+
+          if (chiCut > 0.0f) {
+            const float dd  = std::sqrt(r2) - r_;
+            const float bnd = (std::max(werr*werr, terr*terr) + maxC2_)*1.01f;
+            if (dd*dd > chiCut*bnd) return {kHugeChi2, 0.0f};
+          }
+
+          const float vdx  = h.vdx[k], vdy = h.vdy[k];
+          const float cdd2 =  dx*vdx + dy*vdy;
+          const float cpd2 = -dy*vdx + dx*vdy;
+
+          float s, c;
+          polySinCos(h.z[k]*dpdz_ + phi0_, s, c);
+
+          const float dhx    = dx - r_*c;
+          const float dhy    = dy - r_*s;
+          const float dwire  =  vdx*dhx + vdy*dhy;
+          const float dtrans = -vdy*dhx + vdx*dhy;
+
+          const float r2inv  = 1.0f / r2;
+          const float wres2  = werr*werr + (crad2_*cdd2*cdd2 + cperp2_*cpd2*cpd2)*r2inv;
+          const float tres2  = terr*terr + (crad2_*cpd2*cpd2 + cperp2_*cdd2*cdd2)*r2inv;
+          return {dwire*dwire/wres2, dtrans*dtrans/tres2};
+        }
+
+      private:
+        static constexpr float kHugeChi2 = 1e30f;
+        float cx_, cy_, r_, dpdz_, phi0_, crad2_, cperp2_, maxC2_;
+    };
+
+    // helicity = sign of dphi/dz
+    Helicity helicityOf(const CandHelix& h) {return h.dpdz_ > 0 ? Helicity::poshel : Helicity::neghel;}
+
+  }
+
+
+
 
   class RobustMultiHelixFinder : public art::EDProducer
   {
@@ -104,43 +224,57 @@ namespace mu2e {
 
       struct Config
       {
-        using Name = fhicl::Name;
+        using Name    = fhicl::Name;
         using Comment = fhicl::Comment;
 
-        fhicl::Atom<art::InputTag> comboHitCollection    {Name("ComboHitCollection"),     Comment("ComboHit collection Name")    };
-        fhicl::Atom<art::InputTag> timeClusterCollection {Name("TimeClusterCollection"),  Comment("TimeCluster collection Name") };
-        fhicl::Atom<art::InputTag> caloClusterCollection {Name("CaloClusterCollection"),  Comment("CaloCluster collection Name") };
-        fhicl::Sequence<int>       helicities            {Name("Helicities"),             Comment("Helicity values") };
-        fhicl::Atom<float>         maxEdepHit            {Name("MaxEdepHit"),             Comment("Maximum eDep for hit - circle stage") };
-        fhicl::Atom<unsigned>      minHitStride          {Name("MinHitStride"),           Comment("Minimum number of hits before skipping triplets") };
-        fhicl::Atom<float>         minRadCircle          {Name("MinRadCircle"),           Comment("Minimum circle radius") };
-        fhicl::Atom<float>         maxRadCircle          {Name("MaxRadCircle"),           Comment("Maximum circle radius") };
-        fhicl::Atom<float>         minDZCircle           {Name("MinDZCircle"),            Comment("Minimum Z distance between hits for circle fit") };
-        fhicl::Atom<float>         minDXY2Circle         {Name("MinDXY2Circle"),          Comment("Minimum XY distance between hits for circle fit") };
-        fhicl::Atom<float>         maxDXY2Circle         {Name("MaxDXY2Circle"),          Comment("Maximum XY distance between hits for circle fit") };
-        fhicl::Atom<float>         maxDRCircle           {Name("MaxDRCircle"),            Comment("Maximum radial distance between circle and hit - circle stage") };
-        fhicl::Atom<float>         resCRad               {Name("ResCRad"),                Comment("Radial resolution of track circle") };
-        fhicl::Atom<float>         resCPerp              {Name("ResCPerp"),               Comment("Perpendicular resolution of track circle") };
-        fhicl::Atom<float>         maxDphi               {Name("MaxDphi"),                Comment("Maximum phi difference between hit and dz/dphi line init fit") };
-        fhicl::Atom<float>         maxDphiC              {Name("MaxDphiC"),               Comment("Maximum phiC difference between consecutive hits") };
-        fhicl::Atom<float>         minDZTrk              {Name("MinDZTrk"),               Comment("Minimum DZ track length") };
-        fhicl::Atom<float>         maxDZGap              {Name("MaxDZGap"),               Comment("Maximum DZ gap between hits") };
-        fhicl::Atom<float>         selHitRatio           {Name("SelHitRatio"),            Comment("Ratio of hits selected after dpdz fit") };
-        fhicl::Atom<float>         minDpdz               {Name("MinDpdz"),                Comment("Minimum dp/dz helix candidate") };
-        fhicl::Atom<float>         maxDpdz               {Name("MaxDpdz"),                Comment("Maximum dp/dz helix candidate") };
-        fhicl::Atom<float>         maxChi2Filter         {Name("MaxChi2Filter"),          Comment("Maximum chi2 to filter hits") };
-        fhicl::Atom<float>         maxChi2Recover        {Name("MaxChi2Recover"),         Comment("Maximum chi2 to recover hits") };
-        fhicl::Atom<unsigned>      minStrawHits          {Name("MinStrawHits"),           Comment("Minimum number of Straw hits for a helix candidate") };
-        fhicl::Atom<unsigned>      minnTotHits           {Name("MinnTotHits"),            Comment("Minimum number of Straw+Calo hits for a helix candidate") };
-        fhicl::Atom<float>         ccMinEnergy           {Name("CaloClusterMinE"),        Comment("Minimum calo cluster energy") };
-        fhicl::Atom<unsigned>      ccWeight              {Name("CaloClusterWeight"),      Comment("Calo cluster weight") };
-        fhicl::Atom<float>         ccmaxDT               {Name("CaloClustermaxDT"),       Comment("Maximum time difference calo time and hits time") };
-        fhicl::Atom<float>         ccmaxChi2             {Name("CaloClusterChi2"),        Comment("Maximum chi2 for calo hit to be associated to trk") };
-        fhicl::Atom<float>         ccXYerr               {Name("CaloClusterXYerr"),       Comment("XY position error of calo cluster") };
-        fhicl::Atom<float>         ccRmin                {Name("CaloClusterRmin"),        Comment("Effective calorimeter inner radius") };
-        fhicl::Atom<unsigned>      nMaxTrkIter           {Name("NMaxTrkIter"),            Comment("Number of track finding iterations") };
-        fhicl::Atom<int>           diagLevel             {Name("DiagLevel"),              Comment("Diag level"), 0 };
-        fhicl::Table<Config_types> diagPlugin            {Name("DiagPlugin"),             Comment("Diag Plugin config")};
+        // ---- inputs and outputs
+        fhicl::Atom<art::InputTag>   comboHitCollection    {Name("ComboHitCollection"),     Comment("ComboHit collection")};
+        fhicl::Atom<art::InputTag>   caloClusterCollection {Name("CaloClusterCollection"),  Comment("CaloCluster collection")};
+        fhicl::Sequence<int>         helicities            {Name("Helicities"),             Comment("Helicities that are searched (sign of dphi/dz): [1], [-1] or [-1,1]")};
+
+        // ---- pools
+        fhicl::Atom<float>           winWidth              {Name("WindowWidth"),            Comment("Window width [ns]"), 40.0f};
+        fhicl::Atom<float>           winStride             {Name("WindowStride"),           Comment("Window stride [ns]"), 10.0f};
+        fhicl::Sequence<std::string> winSelBits            {Name("SelectionBits"),          Comment("StrawHitFlag bits a hit must have")};
+        fhicl::Sequence<std::string> winBkgBits            {Name("BackgroundBits"),         Comment("StrawHitFlag bits that exclude a hit")};
+        fhicl::Atom<unsigned>        nMaxTrkIter           {Name("NMaxTrkIter"),            Comment("Maximum number of helices searched in one pool")};
+
+        // ---- seeds
+        fhicl::Atom<float>           minRadCircle          {Name("MinRadCircle"),           Comment("Minimum seed circle radius [mm]")};
+        fhicl::Atom<float>           maxRadCircle          {Name("MaxRadCircle"),           Comment("Maximum seed circle radius [mm]")};
+        fhicl::Atom<float>           minDZCircle           {Name("MinDZCircle"),            Comment("Minimum z distance between consecutive seed hits [mm]")};
+        fhicl::Atom<float>           minDXY2Circle         {Name("MinDXY2Circle"),          Comment("Minimum squared xy distance between seed hits [mm^2]")};
+        fhicl::Atom<float>           minDpdz               {Name("MinDpdz"),                Comment("Minimum |dphi/dz| [rad/mm]")};
+        fhicl::Atom<float>           maxDpdz               {Name("MaxDpdz"),                Comment("Maximum |dphi/dz| [rad/mm]")};
+        fhicl::Atom<float>           seedBudget            {Name("SeedBudget"),             Comment("Approximate number of seed triplets per pool")};
+
+        // ---- candidate
+        fhicl::Atom<float>           maxDRCircle           {Name("MaxDRCircle"),            Comment("Maximum distance between a hit and the seed circle [mm]")};
+        fhicl::Atom<float>           maxDphi               {Name("MaxDphi"),                Comment("Maximum phi difference between a hit and the phi(z) line of the seed [rad]")};
+        fhicl::Atom<float>           selHitRatio           {Name("SelHitRatio"),            Comment("Minimum ratio of hits kept by the phi-z cleaning to hits within MaxDRCircle")};
+        fhicl::Atom<float>           resCRad               {Name("ResCRad"),                Comment("Relative radial uncertainty of the helix in the chi2 (x radius)")};
+        fhicl::Atom<float>           resCPerp              {Name("ResCPerp"),               Comment("Relative perpendicular uncertainty of the helix in the chi2 (x radius)")};
+        fhicl::Atom<float>           terrAdd               {Name("TerrAdd"),                Comment("Extra precise-direction hit error added in quadrature, in the chi2 and in the helix fit [mm]")};
+        fhicl::Atom<float>           maxChi2Recover        {Name("MaxChi2Recover"),         Comment("Maximum chi2 to recover a hit of the pool")};
+        fhicl::Atom<unsigned>        minComboHits          {Name("MinComboHits"),           Comment("Minimum number of ComboHits of a helix")};
+        fhicl::Atom<float>           maxChi2Trans          {Name("MaxChi2Trans"),           Comment("Maximum mean chi2 per straw hit of the residual across the wire")};
+        fhicl::Atom<float>           maxChi2Remove         {Name("MaxChi2Remove"),          Comment("Maximum chi2 of a hit in an helix to be removed from all windows")};
+        fhicl::Atom<unsigned>        minnTotHits           {Name("MinnTotHits"),            Comment("Minimum number of straw hits + calorimeter weight of a candidate")};
+        fhicl::Atom<unsigned>        minStrawHits          {Name("MinStrawHits"),           Comment("Minimum number of straw hits of a candidate")};
+        fhicl::Atom<float>           thresholdDir          {Name("ThresholdDir"),           Comment("Minimum significance of the flight direction z-t fit to determine the helix direction")};
+
+        // ---- calorimeter
+        fhicl::Atom<float>           ccMinEnergy           {Name("CaloClusterMinE"),        Comment("Minimum cluster energy [MeV]")};
+        fhicl::Atom<unsigned>        ccWeight              {Name("CaloClusterWeight"),      Comment("Weight of an associated cluster in the hit count")};
+        fhicl::Atom<float>           ccmaxDT               {Name("CaloClustermaxDT"),       Comment("Maximum time difference between the cluster and the pool/helix [ns]")};
+        fhicl::Atom<float>           ccmaxChi2             {Name("CaloClusterChi2"),        Comment("Maximum chi2 of the cluster position")};
+        fhicl::Atom<float>           ccXYerr               {Name("CaloClusterXYerr"),       Comment("Cluster position error [mm]")};
+        fhicl::Atom<float>           ccRmin                {Name("CaloClusterRmin"),        Comment("Effective calorimeter inner radius [mm]")};
+        fhicl::Atom<float>           ccRefN                {Name("CaloClusterRefN"),        Comment("Calorimeter tolerances grow by RefN/nStrawHits (at most x3) below RefN straw hits")};
+
+        // ---- diagnostics
+        fhicl::Atom<int>             diagLevel             {Name("DiagLevel"),              Comment("Diagnostics level"), 0};
+        fhicl::Table<Config_types>   diagPlugin            {Name("DiagPlugin"),             Comment("Diagnostics plugin")};
       };
       explicit RobustMultiHelixFinder(const art::EDProducer::Table<Config>& config);
       virtual void produce(art::Event& event);
@@ -148,598 +282,583 @@ namespace mu2e {
 
 
     private:
-      const art::ProductToken<ComboHitCollection>    chToken_;
-      const art::ProductToken<TimeClusterCollection> tcToken_;
-      const art::ProductToken<CaloClusterCollection> ccToken_;
-      float                                          maxEdepHit_;
-      unsigned                                       minHitStride_;
-      float                                          minRadCircle_;
-      float                                          maxRadCircle_;
-      float                                          minDZCircle_;
-      float                                          minDXY2Circle_;
-      float                                          maxDXY2Circle_;
-      float                                          maxDRCircle_;
-      float                                          resCRad_;
-      float                                          resCPerp_;
-      float                                          minDpdz_;
-      float                                          maxDpdz_;
-      float                                          maxDphi_;
-      float                                          maxDphiC_;
-      float                                          minDZTrk_;
-      float                                          maxDZGap_;
-      float                                          selHitRatio_;
-      float                                          maxChi2Filter_;
-      float                                          maxChi2Recover_;
-      unsigned                                       minStrawHits_;
-      unsigned                                       minnTotHits_;
-      float                                          ccMinEnergy_;
-      unsigned                                       ccWeight_;
-      float                                          ccmaxDT_;
-      float                                          ccmaxChi2_;
-      float                                          ccXYerr_;
-      float                                          ccRmin2_;
-      unsigned                                       nMaxTrkIter_;
-      const Calorimeter*                             cal_;
-      int                                            iev_;
-      int                                            diag_;
-      std::unique_ptr<ModuleHistToolBase>            diagTool_;
-      Data_types                                     data_;
-      std::vector<Helicity>                          hels_;
-
-
-
-      void      findAllHelices        (art::Event& event, mapHelix& helcols, const art::ValidHandle<TimeClusterCollection>& tcH,
+      // event and pools
+      void      findAllHelices        (art::Event& event, mapHelix& helcols, TimeClusterCollection& tccol,
                                        const art::ValidHandle<ComboHitCollection>& chH, const art::ValidHandle<CaloClusterCollection>& ccH);
-      void      filterDuplicateHelices(HelixSeedCollection& helices);
-      void      findHelicesInTC       (mapHelix& helcols, const art::Ptr<TimeCluster>& tcArtPtr, const TimeCluster& tc,
-                                       const ComboHitCollection& chcol, const CaloClusterCollection& cccol);
+      void      fillCaloClusters      (const CaloClusterCollection& cccol);
+      void      fillHitFlat           (HitFlat& hitsf, const ComboHitCollection& chcol, const strawHitIndices& idx) const;
+      void      findHelicesInWindows  (mapHelix& helcols,  TimeClusterCollection& tccol, const ComboHitCollection& chcol);
+      void      findHelicesInPool     (mapHelix& helcols, TimeClusterCollection& tccol, strawHitIndices& pool, float timePool, const ComboHitCollection& chcol);
+      void      storeHelix            (mapHelix& helcols, TimeClusterCollection& tccol, const CandHelix& helix, const strawHitIndices& pool,
+                                       unsigned poolStrawHits, const ComboHitCollection& chcol) const;
+      void      removeHelixHits       (const CandHelix& helix, strawHitIndices& pool);
 
-      CandHelix findHelixCandidate    (const ComboHitCollection& chcol, const strawHitIndices& hits, const CaloCluHits& caloHits);
-      void      assignHitsCircle      (const HitFlat& hitsf,            CandHelix& helix,            const CaloCluHits& caloHits);
-      void      checkCaloHitChi2      (const CaloCluHits& caloHits,     CandHelix& helix);
-
-      //std::vector<float> chi2XYCircleFast(const HitFlat& hitsf, float centerX, float centerY, float radius);
-      std::vector<float> chi2Helix    (const HitFlat& hitsf, const CandHelix& helix);
-
-      //void      initDpdzScan          (const HitFlat& hitsf, CandHelix& helix, const std::vector<size_t>& hitsScan);
-      void      initDpdzTriplet       (const HitFlat& hitsf, CandHelix& helix, size_t is, size_t js, size_t ks);
-      void      fillPhiZFitter        (const HitFlat& hitsf, const CandHelix& helix, LSFitter& zphiFitter);
-      void      cleanDpdzHits         (const HitFlat& hitsf, CandHelix& helix);
-      bool      checkHelixQual        (const HitFlat& hitsf, const CandHelix& helix, int nshCircle);
-      void      calcTimeProp          (const HitFlat& hitsf, CandHelix& helix);
-
-      void      helixFilterChi2       (const HitFlat& hitsf, CandHelix& helix);
-      void      fitCircle             (const HitFlat& hitsf, CandHelix& helix);
-      void      refineHelix              (      HitFlat& hitsf, CandHelix& helix);
+      // search in a pool
+      CandHelix findHelixCandidate    (const ComboHitCollection& chcol, const strawHitIndices& pool, const CaloCluHits& caloHits);
+      bool      buildCandidate        (CandHelix& helix, const CaloCluHits& caloHits);
+      void      seedFromClusters      (const CaloCluHits& caloHits, CandHelix& helix, CandHelix& best);
+      void      initDpdzTriplet       (const HitFlat& hitsf, CandHelix& helix, size_t is, size_t js, size_t ks) const;
+      void      assignHitsCircle      (const HitFlat& hitsf, CandHelix& helix, const CaloCluHits& caloHits) const;
+      void      setPhiC               (HitFlat& hitsf, const CandHelix& helix) const;
+      void      cleanDpdzHits         (const HitFlat& hitsf, CandHelix& helix) const;
       void      helixRecoverChi2      (const HitFlat& hitsf, CandHelix& helix);
-      float     helixCalcChi2         (const HitFlat& hitsf, CandHelix& helix);
+      bool      fitHelixGN            (const HitFlat& hitsf, CandHelix& helix) const;
+      void      fitTimeZ              (const HitFlat& hitsf, CandHelix& helix) const;
+      void      checkCaloHitChi2      (const CaloCluHits& caloHits, CandHelix& helix) const;
+      void      chi2Helix             (const HitFlat& hitsf, const CandHelix& helix, float chiCut, std::vector<float>& chisqvec) const;
+      HitChi2   helixChi2             (const HitFlat& hitsf, const CandHelix& helix) const;
+      HelixSeed makeSeed              (const CandHelix& helix, const ComboHitCollection& chcol, const art::Ptr<TimeCluster>& tcPtr) const;
+      bool      pitchOK               (float dpdz) const {return std::fabs(dpdz) >= minDpdz_ && std::fabs(dpdz) <= maxDpdz_;}
+      bool      enoughHits            (unsigned nStrawHits, unsigned nComboHits) const {return nStrawHits >= minStrawHits_ && nComboHits >= minComboHits_;}
+      bool      enoughHits            (const CandHelix& h) const {return enoughHits(h.nStrawHits_, h.nComboHits()) && h.nhitsTot() >= minnTotHits_;}
 
+      // diagnostics
       void      printHelix            (const HelixSeed& helix);
       void      fillDiag              (mapHelix& helcols, const ComboHitCollection& chcol);
+
+
+      const art::ProductToken<ComboHitCollection>    chToken_;
+      const art::ProductToken<CaloClusterCollection> ccToken_;
+
+      float                               minRadCircle_, maxRadCircle_;
+      float                               minDZCircle_, minDXY2Circle_, maxDXY2Circle_;
+      float                               minDpdz_, maxDpdz_, seedBudget_;
+      float                               maxDRCircle_, maxDphi_, selHitRatio_;
+      float                               resCRad_, resCPerp_, terrAdd2_, maxChi2Recover_, maxChi2Remove_, maxChi2Trans_;
+      unsigned                            minComboHits_, minStrawHits_, minnTotHits_, nMaxTrkIter_;
+      float                               thresholdDir_;
+      float                               ccMinEnergy_, ccmaxDT_, ccmaxChi2_;
+      float                               ccXYerr_, ccRmin2_, ccRefN_;
+      unsigned                            ccWeight_;
+      float                               winWidth_, winStride_;
+      StrawHitFlag                        winHitSel_, winBkgMask_;
+      bool                                allowPos_, allowNeg_;
+      std::vector<Helicity>               hels_;
+      const Calorimeter*                  cal_;
+      int                                 iev_;
+      int                                 diag_;
+      std::unique_ptr<ModuleHistToolBase> diagTool_;
+      Data_types                          data_;
+
+      // product ids and getters of the collections that the art::Ptr point to (set once per event)
+      art::ProductID                      tcPID_, ccPID_;
+      const art::EDProductGetter*         tcGetter_ = nullptr;
+      const art::EDProductGetter*         ccGetter_ = nullptr;
+
+      // scratch buffers, reused between candidates, pools and events
+      HitFlat                             hitsf_, hitsAll_, seed3_;
+      std::vector<CaloSeed>               caloSeeds_;
+      std::vector<unsigned>               clusterHits_;
+      std::vector<float>                  chiAll_, chiEv_;
+      CaloCluHits                         caloAll_, caloHits_;
+      std::vector<char>                   usedHit_;
+      std::vector<WinHit>                 winHits_, winPool_;
+      std::vector<WinRange>               wins_;
+      strawHitIndices                     hitsPool_, hitsEvt_;
   };
 
 
   RobustMultiHelixFinder::RobustMultiHelixFinder(const art::EDProducer::Table<Config>& config):
     art::EDProducer   {config},
     chToken_          {consumes<ComboHitCollection>   (config().comboHitCollection())},
-    tcToken_          {consumes<TimeClusterCollection>(config().timeClusterCollection())},
     ccToken_          {consumes<CaloClusterCollection>(config().caloClusterCollection())},
-    maxEdepHit_       (config().maxEdepHit()),
-    minHitStride_     (config().minHitStride()),
     minRadCircle_     (config().minRadCircle()),
     maxRadCircle_     (config().maxRadCircle()),
     minDZCircle_      (config().minDZCircle()),
     minDXY2Circle_    (config().minDXY2Circle()),
-    maxDXY2Circle_    (config().maxDXY2Circle()),
-    maxDRCircle_      (config().maxDRCircle()),
-    resCRad_          (config().resCRad()),
-    resCPerp_         (config().resCPerp()),
+    maxDXY2Circle_    (4.0f*config().maxRadCircle()*config().maxRadCircle()),
     minDpdz_          (config().minDpdz()),
     maxDpdz_          (config().maxDpdz()),
+    seedBudget_       (config().seedBudget()),
+    maxDRCircle_      (config().maxDRCircle()),
     maxDphi_          (config().maxDphi()),
-    maxDphiC_         (config().maxDphiC()),
-    minDZTrk_         (config().minDZTrk()),
-    maxDZGap_         (config().maxDZGap()),
     selHitRatio_      (config().selHitRatio()),
-    maxChi2Filter_    (config().maxChi2Filter()),
+    resCRad_          (config().resCRad()),
+    resCPerp_         (config().resCPerp()),
+    terrAdd2_         (config().terrAdd()*config().terrAdd()),
     maxChi2Recover_   (config().maxChi2Recover()),
-    minStrawHits_     (std::max(config().minStrawHits(),3u)),
-    minnTotHits_      (std::max(config().minnTotHits(),3u)),
+    maxChi2Remove_    (config().maxChi2Remove()),
+    maxChi2Trans_     (config().maxChi2Trans()),
+    minComboHits_     (config().minComboHits()),
+    minStrawHits_     (config().minStrawHits()),
+    minnTotHits_      (config().minnTotHits()),
+    nMaxTrkIter_      (config().nMaxTrkIter()),
+    thresholdDir_     (config().thresholdDir()),
     ccMinEnergy_      (config().ccMinEnergy()),
-    ccWeight_         (config().ccWeight()),
     ccmaxDT_          (config().ccmaxDT()),
     ccmaxChi2_        (config().ccmaxChi2()),
     ccXYerr_          (config().ccXYerr()),
     ccRmin2_          (config().ccRmin()*config().ccRmin()),
-    nMaxTrkIter_      (config().nMaxTrkIter()),
+    ccRefN_           (config().ccRefN()),
+    ccWeight_         (config().ccWeight()),
+    winWidth_         (config().winWidth()),
+    winStride_        (config().winStride()),
+    winHitSel_        (StrawHitFlag(config().winSelBits())),
+    winBkgMask_       (StrawHitFlag(config().winBkgBits())),
+    allowPos_         (false),
+    allowNeg_         (false),
+    cal_              (nullptr),
     iev_              (0),
-    diag_             (config().diagLevel()),
-    diagTool_(),
-    data_()
+    diag_             (config().diagLevel())
   {
-    std::vector<int> helvals = config().helicities();
+
+    produces<TimeClusterCollection>();
+    const std::vector<int> helvals = config().helicities();
     for (const auto& hv : helvals) {
       Helicity hel(hv);
       hels_.emplace_back(hel);
       produces<HelixSeedCollection>(Helicity::name(hel));
+      if (hel == Helicity::poshel) allowPos_=true;
+      if (hel == Helicity::neghel) allowNeg_=true;
     }
+
     if (diag_) diagTool_ = art::make_tool<ModuleHistToolBase>(config().diagPlugin," ");
   }
 
 
-  //--------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::beginJob(){
-    if (diag_){
-       art::ServiceHandle<art::TFileService> tfs;
-       diagTool_->bookHistograms(tfs);
+  void RobustMultiHelixFinder::beginJob()
+  {
+    if (diag_) {
+      art::ServiceHandle<art::TFileService> tfs;
+      diagTool_->bookHistograms(tfs);
     }
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::produce(art::Event& event )
+  void RobustMultiHelixFinder::produce(art::Event& event)
   {
-    //if (diag_>0) std::cout<<"Event "<<event.id().event()<<std::endl;
     iev_ = event.id().event();
 
-    const auto& tcH = event.getValidHandle(tcToken_);
     const auto& chH = event.getValidHandle(chToken_);
     const auto& ccH = event.getValidHandle(ccToken_);
 
     mapHelix helcols;
     for (const auto& hel : hels_) helcols[hel] = std::unique_ptr<HelixSeedCollection>(new HelixSeedCollection());
-    findAllHelices(event, helcols,tcH, chH, ccH);
+    std::unique_ptr<TimeClusterCollection> tccol(new TimeClusterCollection);
+
+    findAllHelices(event, helcols, *tccol, chH, ccH);
+
     for (const auto& hel : hels_) event.put(std::move(helcols[hel]),Helicity::name(hel));
+    event.put(std::move(tccol));
+
+
   }
 
 
+  //============================================================================================================================
+  // Event and pools
+  //============================================================================================================================
 
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Find all helices in an event (hopefully), some timeCluster implementations have overlapping content, so filter duplicates
-  void RobustMultiHelixFinder::findAllHelices(art::Event& event, mapHelix& helcols, const art::ValidHandle<TimeClusterCollection>& tcH,
-                                              const art::ValidHandle<ComboHitCollection>& chH,
-                                              const art::ValidHandle<CaloClusterCollection>& ccH)
+  void RobustMultiHelixFinder::findAllHelices(art::Event& event, mapHelix& helcols,
+                                               TimeClusterCollection& tccol,
+                                               const art::ValidHandle<ComboHitCollection>& chH,
+                                               const art::ValidHandle<CaloClusterCollection>& ccH)
   {
     cal_ = &(*GeomHandle<Calorimeter>());
 
-    const TimeClusterCollection& tccol(*tcH);
-    const ComboHitCollection&    chcol(*chH);
-    const CaloClusterCollection& cccol(*ccH);
-
+    const ComboHitCollection& chcol(*chH);
     if (diag_) {data_.reset(); data_.event_=&event; data_.chcol_ = &chcol;}
 
-    for (size_t index=0;index<tccol.size();++index) {
-      const auto tcArtPtr = art::Ptr<TimeCluster>(tcH,index);
-      const auto& tc = tccol[index];
-      findHelicesInTC(helcols,tcArtPtr,tc,chcol,cccol);
-    }
-    filterDuplicateHelices(*helcols[Helicity::poshel]);
-    filterDuplicateHelices(*helcols[Helicity::neghel]);
+    // the Ptr of the TimeCluster (collection produced by this module) and of the CaloCluster (input collection)
+    tcPID_    = event.getProductID<TimeClusterCollection>();
+    tcGetter_ = event.productGetter(tcPID_);
+    ccPID_    = ccH.id();
+    ccGetter_ = event.productGetter(ccPID_);
+
+    fillCaloClusters(*ccH);
+    findHelicesInWindows(helcols, tccol, chcol);
 
     if (diag_) {
       fillDiag(helcols,chcol);
-      //diagTool_->fillHistograms(&data_);
-      if (diag_>2) for (const auto& hel : *helcols[Helicity::poshel]) printHelix(hel);
-      if (diag_>2) for (const auto& hel : *helcols[Helicity::neghel]) printHelix(hel);
+      diagTool_->fillHistograms(&data_);
+      if (diag_>2) for (const auto& hl : hels_) for (const auto& hel : *helcols[hl]) printHelix(hel);
     }
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Filter helices which have the same set of hits in common
-  void RobustMultiHelixFinder::filterDuplicateHelices(HelixSeedCollection& helices)
+  // Calorimeter clusters above CaloClusterMinE, in the tracker frame, once per event
+  void RobustMultiHelixFinder::fillCaloClusters(const CaloClusterCollection& cccol)
   {
-    for (auto first = helices.begin(); first != helices.end(); ++first)
+    caloAll_.clear();
+    for (unsigned icc=0; icc<cccol.size(); ++icc)
     {
-      if (first->hits().empty()) continue;
-      for (auto second = std::next(first); second != helices.end(); ++second)
-      {
-        if (second->hits().empty()) continue;
+      const auto& ccalo = cccol[icc];
+      if (ccalo.energyDep() < ccMinEnergy_) continue;
+      const auto pos = cal_->mu2eToTracker(cal_->diskFFToMu2e(ccalo.diskID(),ccalo.cog3Vector()));
+      caloAll_.emplace_back(pos.x(),pos.y(),pos.z(),ccalo.time(),ccalo.energyDep(),ccXYerr_, icc);
+    }
+  }
 
-        size_t result = 0;
-        auto helix1 = first->hits();
-        auto helix2 = second->hits();
-        auto iter1  = helix1.begin();
-        auto iter2  = helix2.begin();
-        while (iter1 != helix1.end() && iter2 != helix2.end()) {
-          if      (iter1->index(0) < iter2->index(0)) ++iter1;
-          else if (iter2->index(0) < iter1->index(0)) ++iter2;
-          else { ++result; ++iter1; ++iter2; }
-        }
+  // Slide a time window over the selected hits and search every window, the largest first
+  void RobustMultiHelixFinder::findHelicesInWindows(mapHelix& helcols, TimeClusterCollection& tccol,
+                                                     const ComboHitCollection& chcol)
+  {
+    usedHit_.assign(chcol.size(), 0);
 
-        if (result != helix1.size() || result != helix2.size()) continue;
+    // selected hits sorted in time
+    winHits_.clear();
+    for (size_t i=0; i<chcol.size(); ++i) {
+      const auto& ch = chcol[i];
+      if (!ch.flag().hasAllProperties(winHitSel_) || ch.flag().hasAnyProperty(winBkgMask_)) continue;
+      WinHit wh;
+      wh.t   = ch.correctedTime();
+      wh.uid = ch.strawId().uniquePanel();
+      wh.nsh = ch.nStrawHits();
+      wh.idx = i;
+      winHits_.push_back(wh);
+    }
+    std::stable_sort(winHits_.begin(), winHits_.end(), [](const WinHit& a, const WinHit& b) {return a.t < b.t;});
 
-        if (first->hits().size() >= second->hits().size()) second->_hhits.clear();
-        else                                               first->_hhits.clear();
+    // flat copy of all the selected hits: after each helix, the hits close to it (in any window) are taken out of the search
+    if (maxChi2Remove_ > 0.f) {
+      hitsEvt_.clear();
+      for (const auto& wh : winHits_) hitsEvt_.push_back(wh.idx);
+      fillHitFlat(hitsAll_, chcol, hitsEvt_);
+    }
+
+    // window q holds the hits with t in [t0+q*stride, t0+q*stride+width): range [b,e) of winHits_
+    wins_.clear();
+    if (!winHits_.empty() && winStride_ > 0.f) {
+      const float tmin = winHits_.front().t, tmax = winHits_.back().t;
+      size_t b = 0, e = 0;
+      for (float t0 = tmin - winWidth_ + winStride_; t0 < tmax; t0 += winStride_) {
+        while (b < winHits_.size() && winHits_[b].t <  t0)            ++b;
+        while (e < winHits_.size() && winHits_[e].t <  t0 + winWidth_) ++e;
+        wins_.push_back({b, std::max(b, e)});
       }
     }
 
-    auto predEmpty = [](const HelixSeed& hel) { return hel.hits().empty(); };
-    helices.erase(std::remove_if(helices.begin(), helices.end(), predEmpty), helices.end());
-  }
-
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Find all helices in a timeCluster for both helicities. Can find up to nMaxTrkIter helices for each helicity
-  void RobustMultiHelixFinder::findHelicesInTC(mapHelix& helcols, const art::Ptr<TimeCluster>& tcArtPtr, const TimeCluster& tc,
-                                                const ComboHitCollection& chcol, const CaloClusterCollection& cccol)
-  {
-    //Select calo clusters compatible with time cluster
-    CaloCluHits caloHits;
-    float timeCluster(tc.t0().t0());
-    for (const auto& ccalo : cccol)
-    {
-       if (fabs(ccalo.time() - timeCluster) > ccmaxDT_) continue;
-       auto ccPosTrk = cal_->mu2eToTracker(cal_->diskFFToMu2e(ccalo.diskID(),ccalo.cog3Vector()));
-       caloHits.emplace_back(CaloCluHit(ccPosTrk.x(),ccPosTrk.y(),ccPosTrk.z(),ccalo.time(),ccalo.energyDep(),ccXYerr_));
+    // largest window (in straw hits) first
+    std::vector<size_t> order(wins_.size());
+    std::vector<float>  swWin(wins_.size(), 0.f);
+    for (size_t q=0; q<wins_.size(); ++q) {
+      order[q] = q;
+      for (size_t k=wins_[q].b; k<wins_[q].e; ++k) swWin[q] += winHits_[k].nsh;
     }
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {return swWin[a] > swWin[b];});
 
-    auto hitsToProcess = tc.hits();
-    auto pred = [&chcol](const auto& i, const auto& j) {return chcol[i].strawId().uniquePanel()<chcol[j].strawId().uniquePanel();};
-    sort(hitsToProcess.begin(),hitsToProcess.end(),pred);
+    for (const size_t q : order) {
+      const WinRange& w = wins_[q];
 
-    for (size_t it=0;it<nMaxTrkIter_;++it)
-    {
-      unsigned strawHitsToGo = std::accumulate(hitsToProcess.begin(), hitsToProcess.end(), 0,
-                               [&](unsigned acc, auto ich){return acc + chcol[ich].nStrawHits();});
+      // skip windows that bring no hit that was not already in the previous window
+      if (q > 0 && w.e <= std::max(w.b, wins_[q-1].e)) continue;
 
-      if (strawHitsToGo < minStrawHits_) break;
+      // pool: the hits of the window that no helix has taken yet
+      winPool_.clear();
+      unsigned sw(0);
+      float    st(0);
+      for (size_t k=w.b; k<w.e; ++k) {
+        const WinHit& h = winHits_[k];
+        if (usedHit_[h.idx]) continue;
+        winPool_.push_back(h);
+        sw += h.nsh;
+        st += h.nsh*h.t;
+      }
+      if (winPool_.empty() || !enoughHits(sw, winPool_.size())) continue;
 
-      CandHelix bestHelix = findHelixCandidate(chcol, hitsToProcess, caloHits);
-      if (bestHelix.nStrawHits_ < minStrawHits_) break;
+      std::sort(winPool_.begin(), winPool_.end(), [](const WinHit& a, const WinHit& b) {
+        return a.uid < b.uid || (a.uid == b.uid && a.idx < b.idx);});
+      hitsPool_.clear();
+      for (const auto& h : winPool_) hitsPool_.push_back(h.idx);
 
-      // Remove elements from HitsToProcess if they are found in
-      auto predFound = [&bestHelix](auto x) {return std::find(bestHelix.hits_.begin(),
-                                             bestHelix.hits_.end(), x) != bestHelix.hits_.end();};
-      hitsToProcess.erase(std::remove_if(hitsToProcess.begin(), hitsToProcess.end(), predFound),hitsToProcess.end());
-
-      //Save helix in data structure
-      Helicity bestHelicity = bestHelix.dpdz_ > 0 ? Helicity::poshel: Helicity::neghel;
-      float Rcent  = sqrt(bestHelix.x_*bestHelix.x_+bestHelix.y_*bestHelix.y_);
-      float Fcent  = polyAtan2(bestHelix.y_,bestHelix.x_);
-
-
-      HelixSeed hseed;
-      hseed._helix = RobustHelix(Rcent,Fcent,bestHelix.r_,1.0/bestHelix.dpdz_,bestHelix.phi0_);
-      hseed._hhits.setParent(chcol.parent());
-      hseed._helix._helicity  = bestHelicity;
-      hseed._helix._chi2dXY   = bestHelix.dzdt_;  // Dirty hack to save particle propagation direction
-      hseed._helix._chi2dZPhi = bestHelix.chisq_;
-      hseed._t0 = TrkT0(bestHelix.t0_,bestHelix.t0Err_);
-      for (const auto& ich : bestHelix.hits_) hseed._hhits.emplace_back(chcol[ich]);
-      hseed._status.merge(TrkFitFlag::MPRHelix);
-      hseed._status.merge(TrkFitFlag::helixOK);
-      hseed._timeCluster = tcArtPtr;
-
-      helcols[bestHelicity]->push_back(std::move(hseed));
+      findHelicesInPool(helcols, tccol, hitsPool_, st/sw, chcol);
     }
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Loop over triplets to find helices. Find circle first, then look at full helix
-  CandHelix RobustMultiHelixFinder::findHelixCandidate(const ComboHitCollection& chcol, const strawHitIndices& hitsInit, const CaloCluHits& caloHits)
+  // Find up to NMaxTrkIter helices in a pool (sorted by unique panel); the hits of each helix leave the pool
+  void RobustMultiHelixFinder::findHelicesInPool(mapHelix& helcols, TimeClusterCollection& tccol, strawHitIndices& pool, float timePool, const ComboHitCollection& chcol)
   {
-    //-- Start loop over all hit triplets
-    CandHelix helix(ccWeight_), bestHelix(ccWeight_);
+    caloHits_.clear();
+    for (const auto& c : caloAll_) if (std::fabs(c.t_ - timePool) <= ccmaxDT_) caloHits_.push_back(c);
 
-    //Flag proton tracks here
-    /*
-    int nFlatStr(0),nFlagPRot(0);
-    for (auto idx : hitsInit) {
-      const auto& ch = chcol[idx];
-      nFlatStr += ch.nStrawHits();
-      if (ch.energyDep()>maxEdepHit_) nFlagPRot += ch.nStrawHits();
-    }
-    if (float(nFlagPRot)/float(nFlatStr) > 0.5) return helix;
-    */
-
-    //Flat hit structure to improve vectorization
-    HitFlat hitsf;
-    for (auto idx : hitsInit) {
-      const auto& ch = chcol[idx];
-      hitsf.x.emplace_back(ch.pos().x());
-      hitsf.y.emplace_back(ch.pos().y());
-      hitsf.z.emplace_back(ch.pos().z());
-      hitsf.t.emplace_back(ch.correctedTime());
-      hitsf.edep.emplace_back(ch.energyDep());
-      hitsf.werr.emplace_back(ch.posRes(StrawHitPosition::wire));
-      hitsf.terr.emplace_back(ch.posRes(StrawHitPosition::trans));
-      hitsf.vdx.emplace_back(ch.vDir().x());
-      hitsf.vdy.emplace_back(ch.vDir().y());
-      hitsf.phiC.emplace_back(0.0);
-      hitsf.uid.emplace_back(ch.strawId().uniquePanel());
-      hitsf.nsh.emplace_back(ch.nStrawHits());
-    }
-
-    size_t kstride = hitsInit.size() < minHitStride_ ? 1 : 2;
-    for (size_t i=0; i+2<hitsf.size(); ++i)
+    for (size_t it=0; it<nMaxTrkIter_; ++it)
     {
-      float rad2x1y1  = hitsf.x[i]*hitsf.x[i] + hitsf.y[i]*hitsf.y[i];
-      if (hitsf.edep[i] > maxEdepHit_) continue;
+      const unsigned strawHitsToGo = std::accumulate(pool.begin(), pool.end(), 0u,
+                                     [&](unsigned acc, auto ich){return acc + chcol[ich].nStrawHits();});
+      if (!enoughHits(strawHitsToGo, pool.size())) break;
 
-      for (size_t j=i+1; j+1<hitsf.size(); ++j)
+      const CandHelix best = findHelixCandidate(chcol, pool, caloHits_);
+      if (best.hits_.empty()) break;
+
+      storeHelix(helcols, tccol, best, pool, strawHitsToGo, chcol);   // before the helix hits leave the pool
+      removeHelixHits(best, pool);
+    }
+  }
+
+
+  // The HelixSeed of the candidate and its TimeCluster, stored together (the Ptr of the seed is the position of the cluster in tccol).
+  // The TimeCluster holds all the hits of the pool (ComboHit indices), the helix time and, if there is one, the associated CaloCluster.
+  void RobustMultiHelixFinder::storeHelix(mapHelix& helcols, TimeClusterCollection& tccol, const CandHelix& helix, const strawHitIndices& pool,
+                                           unsigned poolStrawHits, const ComboHitCollection& chcol) const
+  {
+    const auto itcol = helcols.find(helicityOf(helix));
+    if (itcol == helcols.end() || !itcol->second) return;
+
+    TimeCluster tclu;
+    tclu._nsh = poolStrawHits;
+    tclu._t0  = TrkT0(helix.time_.t0, helix.time_.t0Err);
+    for (const auto ih : pool) tclu._strawHitIdxs.emplace_back(ih);
+    if (helix.caloIdx_ != NO_CALO) tclu._caloCluster = art::Ptr<CaloCluster>(ccPID_, caloHits_[helix.caloIdx_].origIdx_, ccGetter_);
+    tccol.push_back(std::move(tclu));
+
+    const art::Ptr<TimeCluster> tcPtr(tcPID_, tccol.size()-1, tcGetter_);
+    itcol->second->push_back(makeSeed(helix, chcol, tcPtr));
+  }
+
+
+  // The hits of the helix are used; the hits of the whole event with a good chi2 are removed from all windows too
+  void RobustMultiHelixFinder::removeHelixHits(const CandHelix& helix, strawHitIndices& pool)
+  {
+    for (const auto ih : helix.hits_) usedHit_[ih] = 1;
+    if (maxChi2Remove_ > 0.f) {
+      chi2Helix(hitsAll_, helix, maxChi2Remove_, chiEv_);
+      for (size_t k=0; k<winHits_.size(); ++k) if (chiEv_[k] < maxChi2Remove_) usedHit_[winHits_[k].idx] = 1;
+    }
+    pool.erase(std::remove_if(pool.begin(), pool.end(), [this](auto x) {return usedHit_[x] != 0;}), pool.end());
+  }
+
+
+  // The HelixSeed of a candidate (hits indexed in the ComboHitCollection)
+  HelixSeed RobustMultiHelixFinder::makeSeed(const CandHelix& best, const ComboHitCollection& chcol, const art::Ptr<TimeCluster>& tcPtr) const
+  {
+    HelixSeed hseed;
+    hseed._helix = RobustHelix(std::sqrt(best.x_*best.x_+best.y_*best.y_), polyAtan2(best.y_,best.x_), best.r_, 1.0/best.dpdz_, best.phi0_);
+    hseed._helix._helicity  = helicityOf(best);
+    hseed._helix._chi2dXY   = best.chisq_;
+    hseed._helix._chi2dZPhi = best.chisqTr_;
+
+    hseed._t0 = TrkT0(best.time_.t0, best.time_.t0Err);
+    hseed._hhits.setParent(chcol.parent());
+    for (const auto ich : best.hits_) hseed._hhits.emplace_back(chcol[ich]);
+    hseed._status.merge(TrkFitFlag::MPRHelix);
+    hseed._status.merge(TrkFitFlag::helixOK);
+    hseed._timeCluster = tcPtr;
+
+    HelixRecoDir helDir(best.time_.dtdz, best.time_.dtdzErr, best.time_.chi2);
+    hseed._recoDir = helDir;
+    hseed._propDir = helDir.predictDirection(thresholdDir_);
+
+    return hseed;
+  }
+
+  //============================================================================================================================
+  // Search in a pool
+  //============================================================================================================================
+
+  // Flat copy of the ComboHits idx (indices into the ComboHitCollection)
+  void RobustMultiHelixFinder::fillHitFlat(HitFlat& hitsf, const ComboHitCollection& chcol, const strawHitIndices& idx) const
+  {
+    hitsf.resize(idx.size());
+    for (size_t n=0; n<idx.size(); ++n) {
+      const auto& ch   = chcol[idx[n]];
+      const auto  pos  = ch.pos();
+      const auto  vdir = ch.vDir();
+      const float te   = ch.posRes(StrawHitPosition::trans);
+      hitsf.x[n]    = pos.x();
+      hitsf.y[n]    = pos.y();
+      hitsf.z[n]    = pos.z();
+      hitsf.t[n]    = ch.correctedTime();
+      hitsf.twei[n] = 1.0/ch.timeVar();
+      hitsf.werr[n] = ch.posRes(StrawHitPosition::wire);
+      hitsf.terr[n] = std::sqrt(te*te + terrAdd2_);
+      hitsf.vdx[n]  = -vdir.y();
+      hitsf.vdy[n]  =  vdir.x();
+      hitsf.uid[n]  = ch.strawId().uniquePanel();
+      hitsf.nsh[n]  = ch.nStrawHits();
+    }
+  }
+
+
+  // Loop over the triplets of the pool; the best candidate is the one with most hits (ties: lower chi2)
+  CandHelix RobustMultiHelixFinder::findHelixCandidate(const ComboHitCollection& chcol, const strawHitIndices& pool, const CaloCluHits& caloHits)
+  {
+    CandHelix helix(ccWeight_), best(ccWeight_);
+
+
+    HitFlat& hitsf = hitsf_;
+    const size_t nhit = pool.size();
+    fillHitFlat(hitsf, chcol, pool);
+
+    // seed budget: strides on the three seed hits so that about seedBudget_ triplets are tried in this pool
+    size_t istride(1), jstride(1), kstride(1);
+    if (seedBudget_ > 0.f) {
+      static const double reduction[8] = {1, 2, 4, 8, 12, 18, 27,64};
+      static const size_t sI[8] = {1,1,1,2,2,2,3,4}, sJ[8] = {1,2,2,2,2,3,3,4}, sK[8] = {1,1,2,2,3,3,3,4};
+      const double N = double(nhit), r = N*N*N/6.0/double(seedBudget_);
+      int pk = 0;
+      for (int q=0; q<8; ++q) if (reduction[q] <= r) pk = q;
+      istride = sI[pk]; jstride = sJ[pk]; kstride = sK[pk];
+    }
+
+
+    // calorimeter-assisted seeds if there are too many hits
+    if (!caloHits.empty()) seedFromClusters(caloHits, helix, best);
+    const bool clusterFound = !best.hits_.empty();
+
+
+    for (size_t i=0; !clusterFound && i+2<nhit; i+=istride)
+    {
+      for (size_t j=i+1; j+1<nhit; j+=jstride)
       {
-        float x2        = hitsf.x[j] - hitsf.x[i];
-        float y2        = hitsf.y[j] - hitsf.y[i];
-        float d12       = x2*x2 + y2*y2;
-        float rad2x2y2  = hitsf.x[j]*hitsf.x[j] + hitsf.y[j]*hitsf.y[j];
-        if (hitsf.edep[j] > maxEdepHit_)                  continue;
-        if (fabs(hitsf.z[j] - hitsf.z[i]) < minDZCircle_) continue;
-        if (d12 < minDXY2Circle_ || d12 > maxDXY2Circle_) continue;
+        const float x2  = hitsf.x[j] - hitsf.x[i];
+        const float y2  = hitsf.y[j] - hitsf.y[i];
+        const float d12 = x2*x2 + y2*y2;
+        if (std::fabs(hitsf.z[j] - hitsf.z[i]) < minDZCircle_) continue;
+        if (d12 < minDXY2Circle_ || d12 > maxDXY2Circle_)      continue;
 
-        for (size_t k=j+1; k<hitsf.size(); k+=kstride)
+        for (size_t k=j+1; k<nhit; k+=kstride)
         {
-          float x3        = hitsf.x[k] - hitsf.x[i];
-          float y3        = hitsf.y[k] - hitsf.y[i];
-          float d13       = x3*x3+y3*y3;
-          float rad2x3y3  = hitsf.x[k]*hitsf.x[k]+hitsf.y[k]*hitsf.y[k];
+          const float x3  = hitsf.x[k] - hitsf.x[i];
+          const float y3  = hitsf.y[k] - hitsf.y[i];
+          const float d13 = x3*x3 + y3*y3;
+          if (std::fabs(hitsf.z[k] - hitsf.z[j]) < minDZCircle_) continue;
+          if (d13 < minDXY2Circle_ || d13 > maxDXY2Circle_)      continue;
 
-          if (hitsf.edep[k] > maxEdepHit_)                  continue;
-          if (fabs(hitsf.z[k] - hitsf.z[j]) < minDZCircle_) continue;
-          if (d13 < minDXY2Circle_ || d13 > maxDXY2Circle_) continue;
+          const float x4  = x3 - x2;
+          const float y4  = y3 - y2;
+          const float d23 = x4*x4 + y4*y4;
+          if (d23 < minDXY2Circle_ || d23 > maxDXY2Circle_)      continue;
 
-          float x4  = hitsf.x[k] - x2;
-          float y4  = hitsf.y[k] - y2;
-          float d23 = x4*x4 + y4*y4;
-          if (d23 < minDXY2Circle_ || d23 > maxDXY2Circle_) continue;
+          // circle through the three hits
+          const float denom = 2.0f*(x2*y3 - x3*y2);
+          if (denom == 0.0f) continue;
 
-          float denom      = 2.0f*(x2*y3 - x3*y2);
-          float numX       = d12*y3 - d13*y2;
-          float numY       = d13*x2 - d12*x3;
-          float centerX    = numX/denom + hitsf.x[i];
-          float centerY    = numY/denom + hitsf.y[i];
-          float radCenter2 = centerX*centerX + centerY*centerY;
+          const float centerX = (d12*y3 - d13*y2)/denom + hitsf.x[i];
+          const float centerY = (d13*x2 - d12*x3)/denom + hitsf.y[i];
+          const float dcx     = hitsf.x[i] - centerX;
+          const float dcy     = hitsf.y[i] - centerY;
+          const float radius  = std::sqrt(dcx*dcx + dcy*dcy);
+          if (radius < minRadCircle_ || radius > maxRadCircle_) continue;
 
-          float dcx        = hitsf.x[i] - centerX;
-          float dcy        = hitsf.y[i] - centerY;
-          float radius     = sqrtf(dcx*dcx + dcy*dcy);
-          if (radius < minRadCircle_ || radius > maxRadCircle_ ) continue;
-          if (radCenter2 > rad2x1y1  || radCenter2 > rad2x2y2 || radCenter2 > rad2x3y3) continue;
-
-          //-- Set the helix candidate
           helix.clear();
           helix.x_ = centerX;
           helix.y_ = centerY;
           helix.r_ = radius;
 
-          //-- Select all hits close to the circle
-          assignHitsCircle(hitsf, helix, caloHits);
-          if (helix.nhitsTot() < minnTotHits_) continue;
-          auto nshCircle = helix.nStrawHits_;
+          // the pitch of the triplet needs only the centre and the three hits: test it before the O(N) hit assignment
+          initDpdzTriplet(hitsf, helix, i, j, k);
+          if (!pitchOK(helix.dpdz_)) continue;
 
-          //-- Estimate dp/dz - slower but possibly more efficient
-          //for (size_t n = 0; n < hitsf.size(); ++n) {
-          //  hitsf.phiC[n] = polyAtan2(hitsf.y[n] - helix.y_, hitsf.x[n] - helix.x_);
-          //}
-          //std::vector<size_t> hitsToScan{i,j,k};
-          //initDpdzScan(hitsf, helix, hitsToScan);
-          //if (fabs(helix.dpdz_) < minDpdz_ || fabs(helix.dpdz_) > maxDpdz_) continue;
+          if (!buildCandidate(helix, caloHits)) continue;
 
-          //-- Estimate dp/dz and recalculate phiC for hits
-          initDpdzTriplet(hitsf,helix,i,j,k);
-          if (fabs(helix.dpdz_) < minDpdz_ || fabs(helix.dpdz_) > maxDpdz_) continue;
-          for (size_t n = 0; n < hitsf.size(); ++n) {
-            hitsf.phiC[n] = polyAtan2(hitsf.y[n] - helix.y_, hitsf.x[n] - helix.x_);
-          }
-
-          //-- Remove incompatible hits
-          cleanDpdzHits(hitsf,helix);
-          if (helix.nStrawHits_ < minStrawHits_) continue;
-
-          //-- Check helix quality after initial helix reco
-          bool passHelix = checkHelixQual(hitsf, helix, nshCircle);
-          if (!passHelix) continue;
-
-          //-- Filter hits
-          helixFilterChi2(hitsf,helix);
-
-          //-- Refine helix xy position and recalculate dpdz/phi0
-          fitCircle(hitsf,helix);
-          if (helix.r_ < minRadCircle_ || helix.r_ > maxRadCircle_ ) continue;
-
-          for (size_t n = 0; n < hitsf.size(); ++n) {
-            hitsf.phiC[n] = atan2f(hitsf.y[n] - helix.y_, hitsf.x[n] - helix.x_);
-          }
-          LSFitter zphiFitter;
-          fillPhiZFitter(hitsf,helix,zphiFitter);
-          helix.dpdz_ = zphiFitter.fa();
-          helix.phi0_ = zphiFitter.fb();
-          if (fabs(helix.dpdz_) < minDpdz_ || fabs(helix.dpdz_) > maxDpdz_) continue;
-
-          //-- Find all compatible hits and calculate dzdt and t0
-          helixRecoverChi2(hitsf,helix);
-          calcTimeProp(hitsf,helix);
-
-          //-- Recheck calo cluster agreement in space and time
-          checkCaloHitChi2(caloHits, helix);
-
-          //-- Select best helix
-          if (helix.nhitsTot() > bestHelix.nhitsTot() || (helix.nhitsTot() == bestHelix.nhitsTot() && helix.chisq_<bestHelix.chisq_) ) {
-            refineHelix(hitsf,helix);
-            helix.chisq_ = helixCalcChi2(hitsf,helix);
-            bestHelix = helix;
-
-            //One could potentially check for a early stopping condition for protons, do not forget to add
-            //for (auto& val : bestHelix.hits_) val = hitsInit[val];
-          }
+          if (helix.betterThan(best)) best = helix;
         }
       }
     }
 
-    if (bestHelix.nhitsTot() < minnTotHits_ ) {bestHelix.clear(); return bestHelix;}
+    if (best.hits_.empty()) return best;
 
-    //-- Do not forget to restore the original indices!
-    for (auto& val : bestHelix.hits_) val = hitsInit[val];
+    // the hits are final: refit the parameters
+    if (fitHelixGN(hitsf, best)) best.chisq_ = helixChi2(hitsf, best).total();
 
-    return bestHelix;
+    for (auto& ih : best.hits_) ih = pool[ih];
+    return best;
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  //Vectorization friendly assignation of hits to the helix
-  void RobustMultiHelixFinder::assignHitsCircle(const HitFlat& hitsf, CandHelix& helix, const CaloCluHits& caloHits)
+  // Seeds from a calorimeter cluster: the circle through the cluster and two hits of the pool. Only the hits that can lie on such a
+  // circle (xy distance to the cluster within the chord limits) are paired; the pitch comes from the two hits and the cluster
+  // (the cluster z is its phi check, as the third hit of a triplet). Updates best with the acceptable candidate of most hits.
+  void RobustMultiHelixFinder::seedFromClusters(const CaloCluHits& caloHits, CandHelix& helix, CandHelix& best)
   {
-     float invDiameter = 0.5f / helix.r_ ;
-     float radius2     = helix.r_*helix.r_ ;
+    const HitFlat& hitsf = hitsf_;
+    HitFlat&       tri   = seed3_;
+    tri.resize(3);
 
-     std::vector<float> val(hitsf.size());
-     for (size_t n = 0; n < hitsf.size(); ++n) {
-         float dx = hitsf.x[n] - helix.x_;
-         float dy = hitsf.y[n] - helix.y_;
-         val[n] = fabsf((dx*dx + dy*dy - radius2)*invDiameter);
-     }
+    for (const auto& cl : caloHits)
+    {
+      clusterHits_.clear();
+      for (size_t n=0; n<hitsf.size(); ++n) {
+        const float dx = hitsf.x[n] - cl.x_, dy = hitsf.y[n] - cl.y_, d2 = dx*dx + dy*dy;
+        if (d2 >= minDXY2Circle_ && d2 <= maxDXY2Circle_) clusterHits_.push_back(n);
+      }
 
-     float previousValue = 1e6f;
-     for (size_t n = 0; n < hitsf.size(); ++n) {
-        if (val[n] > maxDRCircle_) continue;
+      float N = clusterHits_.size();
+      size_t stride = static_cast<size_t>(std::ceil(N*N/2.0/seedBudget_ + 0.5));
 
-        if (helix.hits_.empty() || hitsf.uid[n] != hitsf.uid[helix.hits_.back()]) {
-            previousValue      = val[n];
-            helix.nStrawHits_ += hitsf.nsh[n];
-            helix.hits_.emplace_back(n);
-        } else if (val[n] < previousValue) {
-            previousValue       = val[n];
-            helix.nStrawHits_  += hitsf.nsh[n] - hitsf.nsh[helix.hits_.back()];
-            helix.hits_.back()  = n;
+      caloSeeds_.clear();
+      for (size_t a=0; a+1<clusterHits_.size(); a+= stride)
+      {
+        const unsigned i = clusterHits_[a];
+        for (size_t b=a+1; b<clusterHits_.size(); b+= stride)
+        {
+          const unsigned j  = clusterHits_[b];
+          const float x2  = hitsf.x[j] - hitsf.x[i];
+          const float y2  = hitsf.y[j] - hitsf.y[i];
+          const float d12 = x2*x2 + y2*y2;
+          if (std::fabs(hitsf.z[j] - hitsf.z[i]) < minDZCircle_) continue;
+          if (d12 < minDXY2Circle_ || d12 > maxDXY2Circle_)      continue;
+
+          const float x3  = cl.x_ - hitsf.x[i];
+          const float y3  = cl.y_ - hitsf.y[i];
+          const float d13 = x3*x3 + y3*y3;
+          const float denom = 2.0f*(x2*y3 - x3*y2);
+          if (denom == 0.0f) continue;
+
+          const float cx = (d12*y3 - d13*y2)/denom + hitsf.x[i];
+          const float cy = (d13*x2 - d12*x3)/denom + hitsf.y[i];
+          const float r  = std::sqrt((hitsf.x[i]-cx)*(hitsf.x[i]-cx) + (hitsf.y[i]-cy)*(hitsf.y[i]-cy));
+          if (r < minRadCircle_ || r > maxRadCircle_) continue;
+          caloSeeds_.push_back({i, j, cx, cy});
         }
-     }
+      }
 
-     //-- Add the calo cluster based on radial distance with circle
-     //   take most energetic cluster if there are many
-     float caloE(0);
-     for (size_t icalo=0;icalo<caloHits.size();++icalo) {
-       const auto& caloHit = caloHits[icalo];
-       float dx = caloHit.x_ - helix.x_;
-       float dy = caloHit.y_ - helix.y_;
-       float dr = fabs((dx*dx+dy*dy-radius2)*invDiameter);
-       if (dr < maxDRCircle_ && caloHit.e_ > caloE)
-       {
-          caloE = caloHit.e_;
-          helix.caloIdx_ = icalo;
-       }
-     }
+
+
+      tri.x[2] = cl.x_;  tri.y[2] = cl.y_;  tri.z[2] = cl.z_;
+      for (size_t q=0; q<caloSeeds_.size(); ++q)
+      {
+        const CaloSeed& sd = caloSeeds_[q];
+        helix.clear();
+        helix.x_ = sd.cx;
+        helix.y_ = sd.cy;
+        helix.r_ = std::sqrt((hitsf.x[sd.i]-sd.cx)*(hitsf.x[sd.i]-sd.cx) + (hitsf.y[sd.i]-sd.cy)*(hitsf.y[sd.i]-sd.cy));
+
+        tri.x[0] = hitsf.x[sd.i];  tri.y[0] = hitsf.y[sd.i];  tri.z[0] = hitsf.z[sd.i];
+        tri.x[1] = hitsf.x[sd.j];  tri.y[1] = hitsf.y[sd.j];  tri.z[1] = hitsf.z[sd.j];
+        initDpdzTriplet(tri, helix, 0, 1, 2);
+        if (!pitchOK(helix.dpdz_)) continue;
+
+        if (!buildCandidate(helix, caloHits)) continue;
+        if (helix.betterThan(best)) best = helix;
+      }
+    }
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::checkCaloHitChi2(const CaloCluHits& caloHits, CandHelix& helix)
+  // From a seed circle (with its pitch) to a complete candidate. Returns false if the seed does not lead to an acceptable helix.
+  bool RobustMultiHelixFinder::buildCandidate(CandHelix& helix, const CaloCluHits& caloHits)
   {
-    const int   nMAXITER(10);
+    HitFlat& hitsf = hitsf_;
 
-    if (helix.caloIdx_==MAXCALOHIT) return;
-    const auto& caloHit = caloHits[helix.caloIdx_];
+    assignHitsCircle(hitsf, helix, caloHits);
+    if (helix.nStrawHits_ < minStrawHits_) return false;
+    const unsigned nshCircle = helix.nStrawHits_;
 
-    float deltaTime = helix.dzdt_*caloHits[helix.caloIdx_].z_ + helix.t0_ - caloHits[helix.caloIdx_].t_;
-    if (fabs( helix.dzdt_) > 1e-3 && fabs(deltaTime)>ccmaxDT_)  {helix.caloIdx_=MAXCALOHIT; return;}
+    // remove the hits that disagree with the phi(z) line of the seed; too many removed: not a helix
+    setPhiC(hitsf, helix);
+    cleanDpdzHits(hitsf, helix);
+    if (helix.nStrawHits_ < minStrawHits_ || float(helix.nStrawHits_)/float(nshCircle) < selHitRatio_) return false;
 
-    float phiAtZ = caloHit.z_*helix.dpdz_ + helix.phi0_;
-    float s, c;
-    polySinCos(phiAtZ, s, c);
-    float cx     = helix.x_ + helix.r_*c;
-    float cy     = helix.y_ + helix.r_*s;
-    float cr2    = cx*cx+cy*cy;
+    if (!fitHelixGN(hitsf, helix)) return false;
+    helixRecoverChi2(hitsf, helix);
+    if (!enoughHits(helix)) return false;
 
-    int niter(0);
-    while (cr2 < ccRmin2_ && niter<nMAXITER)
-    {
-      phiAtZ += 20*helix.dpdz_;
-      polySinCos(phiAtZ, s, c);
-      cx     = helix.x_ + helix.r_*c;
-      cy     = helix.y_ + helix.r_*s;
-      cr2    = cx*cx+cy*cy;
-      ++niter;
-    }
+    // combinations of soft tracks have a poor residual across the wire
+    const HitChi2 chi2 = helixChi2(hitsf, helix);
+    if (chi2.trans > maxChi2Trans_) return false;
+    helix.chisq_   = chi2.total();
+    helix.chisqTr_ = chi2.trans;
 
-    float dhx  = caloHit.x_ - (helix.x_ + helix.r_*c);
-    float dhy  = caloHit.y_ - (helix.y_ + helix.r_*s);
-    float chi2 = dhx*dhx/caloHit.xyerr2_ + dhy*dhy/caloHit.xyerr2_;
-    if (chi2 > ccmaxChi2_) helix.caloIdx_ = MAXCALOHIT;
+    fitTimeZ(hitsf, helix);
+    checkCaloHitChi2(caloHits, helix);
+    return enoughHits(helix);
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Calculate chi2 based on circle fit - this might be needed in the future, so keep it
-  /*
-  float RobustMultiHelixFinder::chi2XYCircleFast(const HitFlat& hitsf, float centerX, float centerY, float radius)
-  {
-    std::vector<float> chisqvec;
-    chisqvec.reserve(hitsf.size());
-
-    for (size_t k=0;k<hitsf.size();++k)
-    {
-      float dx     = hitsf.x[k] - centerX;
-      float dy     = hitsf.y[k] - centerY;
-      float r      = sqrtf(dx*dx+dy*dy);
-      float rwdot  = (hitsf.vdx[k]*dx + hitsf.vdy[k]*dy)/r;
-      float dr     = r - radius;
-      float rwdot2 = rwdot*rwdot;
-      float werr   = hitsf.werr[k];
-      float terr   = hitsf.terr[k];
-      float rres2  = werr*werr*rwdot2 + terr*terr*(1.0-rwdot2);
-      float chisq  = dr*dr/rres2;
-      chisqvec.emplace_back(chisq);
-    }
-    return chisqvec;
-  */
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Calculate chi2 with full helix hypothesis - vectorization friendly
-  std::vector<float> RobustMultiHelixFinder::chi2Helix(const HitFlat& hitsf, const CandHelix& helix)
-  {
-    const size_t N = hitsf.size();
-    std::vector<float> chisqvec(N);
-
-    const float cx       = helix.x_;
-    const float cy       = helix.y_;
-    const float r        = helix.r_;
-    const float dpdz     = helix.dpdz_;
-    const float phi0     = helix.phi0_;
-    const float cradres  = resCRad_  * r;
-    const float cperpres = resCPerp_ * r;
-    const float crad2    = cradres  * cradres;
-    const float cperp2   = cperpres * cperpres;
-
-    // Hoisting loop-invariants and using pointer-based access removes
-    // repeated bounds-checking and exposes a simple stride-1 pattern.
-    const float* __restrict__ xp    = hitsf.x.data();
-    const float* __restrict__ yp    = hitsf.y.data();
-    const float* __restrict__ zp    = hitsf.z.data();
-    const float* __restrict__ vdxp  = hitsf.vdx.data();
-    const float* __restrict__ vdyp  = hitsf.vdy.data();
-    const float* __restrict__ werrp = hitsf.werr.data();
-    const float* __restrict__ terrp = hitsf.terr.data();
-    float*       __restrict__ outp  = chisqvec.data();
-
-    for (size_t k = 0; k < N; ++k)
-    {
-      const float dx   = xp[k] - cx;
-      const float dy   = yp[k] - cy;
-      const float r2   = dx*dx + dy*dy;
-      const float cdd2 =  dx*vdxp[k] + dy*vdyp[k];
-      const float cpd2 = -dy*vdxp[k] + dx*vdyp[k];
-
-      float s, c;
-      polySinCos(zp[k]*dpdz + phi0, s, c);
-
-      const float dhx    = dx - r*c;
-      const float dhy    = dy - r*s;
-      const float dwire  =  vdxp[k]*dhx + vdyp[k]*dhy;
-      const float dtrans = -vdyp[k]*dhx + vdxp[k]*dhy;
-
-      const float r2inv  = 1.0f / r2;
-      const float wres2  = werrp[k]*werrp[k] + (crad2*cdd2*cdd2 + cperp2*cpd2*cpd2)*r2inv;
-      const float tres2  = terrp[k]*terrp[k] + (crad2*cpd2*cpd2 + cperp2*cdd2*cdd2)*r2inv;
-
-      outp[k] = dwire*dwire/wres2 + dtrans*dtrans/tres2;
-    }
-    return chisqvec;
-  }
-
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::initDpdzTriplet(const HitFlat& hitsf, CandHelix& helix, size_t is, size_t js, size_t ks)
+  // dphi/dz and phi0 of the seed from its three hits (the loop is over the 2pi ambiguity of the phi difference of hits i and j)
+  void RobustMultiHelixFinder::initDpdzTriplet(const HitFlat& hitsf, CandHelix& helix, size_t is, size_t js, size_t ks) const
   {
     const float zi   = hitsf.z[is];
     const float zj   = hitsf.z[js];
@@ -748,331 +867,288 @@ namespace mu2e {
     const float phij = polyAtan2(hitsf.y[js] - helix.y_, hitsf.x[js] - helix.x_);
     const float phik = polyAtan2(hitsf.y[ks] - helix.y_, hitsf.x[ks] - helix.x_);
 
-    int ilmax  = int((zj-zi)*maxDpdz_/6.2831f - (phij-phii)/6.2831f);
-    int ilmin  = int((zi-zj)*maxDpdz_/6.2831f - (phij-phii)/6.2831f);
+    const int ilmax  = int((zj-zi)*maxDpdz_/kTwoPi - (phij-phii)/kTwoPi);
+    const int ilmin  = int((zi-zj)*maxDpdz_/kTwoPi - (phij-phii)/kTwoPi);
 
     float mindPhi(maxDphi_);
     for (int il=ilmin; il<=ilmax; ++il)
     {
-      float dpdz = (phij-phii + il*6.2831f)/(zj-zi);
-      if (fabs(dpdz) > maxDpdz_ || fabs(dpdz)<minDpdz_) continue;
+      const float dpdz = (phij-phii + il*kTwoPi)/(zj-zi);
+      if (!pitchOK(dpdz)) continue;
+      if ((dpdz > 0 && !allowPos_) || (dpdz < 0 && !allowNeg_))     continue;
 
-      float pOffset = dpdz > 0 ? -3.1415f : 3.1415f;
-      float phi0    = phii - zi*dpdz;
-      float n       = std::trunc((zk*dpdz + phi0 - pOffset)/6.2831f);
-      float dPhi    = fabs(zk*dpdz + phi0 - n*6.2831f - phik);
+      const float pOffset = dpdz > 0 ? -3.1415f : 3.1415f;
+      const float phi0    = phii - zi*dpdz;
+      const float n       = std::trunc((zk*dpdz + phi0 - pOffset)/kTwoPi);
+      const float dPhi    = std::fabs(zk*dpdz + phi0 - n*kTwoPi - phik);
       if (dPhi > mindPhi) continue;
       mindPhi = dPhi;
 
-      float pi    = phii;
-      float pj    = phij + il*6.2831f;
-      float pk    = phik + n*6.2831f;
-      float a     = (3.0*(zi*pi+zj*pj+zk*pk)-(pi+pj+pk)*(zi+zj+zk))/(3.0*(zi*zi+zj*zj+zk*zk)-(zi+zj+zk)*(zi+zj+zk));
-      float b     = ((pi+pj+pk) - a*(zi+zj+zk))/3.0;
+      const float pi = phii;
+      const float pj = phij + il*kTwoPi;
+      const float pk = phik + n*kTwoPi;
+      const float a  = (3.0*(zi*pi+zj*pj+zk*pk)-(pi+pj+pk)*(zi+zj+zk))/(3.0*(zi*zi+zj*zj+zk*zk)-(zi+zj+zk)*(zi+zj+zk));
+      const float b  = ((pi+pj+pk) - a*(zi+zj+zk))/3.0;
       helix.dpdz_ = a;
       helix.phi0_ = b;
     }
   }
 
 
-  /*
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::initDpdzScan(const HitFlat& hitsf, CandHelix& helix, const std::vector<size_t>& hitsScan)
+  // Hits of the pool within MaxDRCircle of the circle (the closest one per panel), and the calorimeter cluster closest to the circle
+  void RobustMultiHelixFinder::assignHitsCircle(const HitFlat& hitsf, CandHelix& helix, const CaloCluHits& caloHits) const
   {
-    unsigned nshBest(0);
-    for (const auto& is : hitsScan){
-      for (const auto js : hitsScan){
-        if (is>=js) continue;
+    const float invDiameter = 0.5f / helix.r_;
+    const float radius2     = helix.r_*helix.r_;
+    const float maxDR2      = maxDRCircle_*maxDRCircle_;
 
-        float dp = fabs(hitsf.phiC[js] - hitsf.phiC[is]);
-        float dz = fabs(hitsf.z[js] - hitsf.z[is]);
+    float previousValue2 = 1e12f;
+    for (size_t n = 0; n < hitsf.size(); ++n) {
+      const float dx = hitsf.x[n] - helix.x_;
+      const float dy = hitsf.y[n] - helix.y_;
+      const float v  = (dx*dx + dy*dy - radius2)*invDiameter; // ~ radial distance, without a square root
+      const float v2 = v*v;
+      if (v2 > maxDR2) continue;
 
-        int ilmax = int( dz*maxDpdz_/6.2831f - dp/6.2831f);
-        int ilmin = int(-dz*maxDpdz_/6.2831f - dp/6.2831f);
-        for (int il=ilmin;il<=ilmax;++il){
-           float dpdz = (dp + il*6.2831f)/dz;
-           if (fabs(dpdz) > maxDpdz_ || fabs(dpdz) < minDpdz_) continue;
+      if (helix.hits_.empty() || hitsf.uid[n] != hitsf.uid[helix.hits_.back()]) {
+        previousValue2     = v2;
+        helix.nStrawHits_ += hitsf.nsh[n];
+        helix.hits_.emplace_back(n);
+      } else if (v2 < previousValue2) {
+        previousValue2     = v2;
+        helix.nStrawHits_ += hitsf.nsh[n] - hitsf.nsh[helix.hits_.back()];
+        helix.hits_.back() = n;
+      }
+    }
 
-           unsigned nsh  = 0;
-           float phi0    = hitsf.phiC[is] - hitsf.z[is]*dpdz;
-           float pOffset = dpdz > 0 ? -3.1415f : 3.1415f;
-           for (const auto& idx : helix.hits_){
-              float dPhi = fmodf(fabsf(hitsf.z[idx]*dpdz +phi0 - hitsf.phiC[idx]),6.2831f);
-              if (dPhi>3.1415f) dPhi = 6.2831f - dPhi;
-              if (dPhi < maxDPhi_) nsh += hitsf.nsh[idx];
-           }
-
-           if (nsh <= nshBest ) continue;
-           nshBest     = nsh;
-           helix.dpdz_ = dpdz;
-           helix.phi0_ = phi0;
-
-           if (nshBest == helix.nStrawHits_) return;
-        }
+    // calorimeter: the most energetic cluster within CaloClusterXYerr of the circle
+    float caloE(0);
+    for (size_t icalo=0; icalo<caloHits.size(); ++icalo) {
+      const auto& caloHit = caloHits[icalo];
+      const float dx = caloHit.x_ - helix.x_;
+      const float dy = caloHit.y_ - helix.y_;
+      const float dr = std::fabs((dx*dx+dy*dy-radius2)*invDiameter);
+      if (dr < ccXYerr_ && caloHit.e_ > caloE) {
+        caloE = caloHit.e_;
+        helix.caloIdx_ = icalo;
       }
     }
   }
-  */
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::cleanDpdzHits(const HitFlat& hitsf, CandHelix& helix)
+
+  // Azimuth of the candidate hits about the circle centre
+  void RobustMultiHelixFinder::setPhiC(HitFlat& hitsf, const CandHelix& helix) const
+  {
+    for (const size_t k : helix.hits_) hitsf.phiC[k] = polyAtan2(hitsf.y[k] - helix.y_, hitsf.x[k] - helix.x_);
+  }
+
+
+  // Remove the hits whose azimuth disagrees with the phi(z) line of the seed by more than MaxDphi
+  void RobustMultiHelixFinder::cleanDpdzHits(const HitFlat& hitsf, CandHelix& helix) const
   {
     auto pred = [&](size_t idx)
     {
-       float dPhi = fmodf(fabsf(hitsf.z[idx]*helix.dpdz_ + helix.phi0_ - hitsf.phiC[idx]),6.2831f);
-       return dPhi > maxDphi_ && 6.2831f-dPhi > maxDphi_;
+      const float dPhi = std::fmod(std::fabs(hitsf.z[idx]*helix.dpdz_ + helix.phi0_ - hitsf.phiC[idx]), kTwoPi);
+      return dPhi > maxDphi_ && kTwoPi-dPhi > maxDphi_;
     };
-
-    helix.hits_.erase(std::remove_if(helix.hits_.begin(), helix.hits_.end(), pred),helix.hits_.end());
-    helix.nStrawHits_=0;
-    for (const auto& i : helix.hits_) helix.nStrawHits_ +=  hitsf.nsh[i];
+    helix.hits_.erase(std::remove_if(helix.hits_.begin(), helix.hits_.end(), pred), helix.hits_.end());
+    helix.nStrawHits_ = 0;
+    for (const auto i : helix.hits_) helix.nStrawHits_ += hitsf.nsh[i];
   }
 
 
- //---------------------------------------------------------------------------------------------------------------------------
- void RobustMultiHelixFinder::fillPhiZFitter(const HitFlat& hitsf, const CandHelix& helix, LSFitter& zphiFitter)
- {
-    zphiFitter.clear();
-    for (const auto& ih : helix.hits_)
-    {
-      float base = hitsf.z[ih]*helix.dpdz_ + helix.phi0_;
-      int   n    = int((base - helix.pOffset())/6.2831f);
-      float dPhi = base - n*6.2831f - hitsf.phiC[ih];
-      if      (dPhi > 3.1415f)  {dPhi -= 6.2831f; ++n;}
-      else if (dPhi < -3.1415f) {dPhi += 6.2831f; --n;}
-      if (fabs(dPhi) < maxDphi_) zphiFitter.add(hitsf.z[ih], hitsf.phiC[ih] + n*6.2831f, hitsf.nsh[ih]);
-    }
-  }
-
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  bool RobustMultiHelixFinder::checkHelixQual(const HitFlat& hitsf, const CandHelix& helix, int nshCircle)
-  {
-     //-- Check  the ratio of surviving hits / circle hits, z entend, and phiC distribution
-     float selHitRatio = float(helix.nStrawHits_)/float(nshCircle);
-     if (selHitRatio < selHitRatio_) return false;
-
-     //-- Check z length and gaps
-     float zLength = hitsf.z[helix.hits_.back()] - hitsf.z[helix.hits_.front()];
-     if (zLength < minDZTrk_) return false;
-
-     float zgap(0);
-     for (size_t i=1;i<helix.hits_.size();++i) zgap = std::max(zgap,hitsf.z[helix.hits_[i]] - hitsf.z[helix.hits_[i-1]]);
-     if (zgap > maxDZGap_) return false;
-
-     //-- Check gaps in phi
-     std::vector<float> phiCvec;
-     for (const auto k : helix.hits_) phiCvec.push_back(hitsf.phiC[k]);
-     std::sort(phiCvec.begin(), phiCvec.end());
-
-     std::vector<float> diffPhiC;
-     for (size_t ii = 0; ii < phiCvec.size(); ++ii)
-     {
-       float dang  = std::abs(phiCvec[(ii+1) % phiCvec.size()] - phiCvec[ii]);
-       diffPhiC.emplace_back(std::min(dang, 6.2831f - dang));
-     }
-     if (diffPhiC.size() > 2) {
-       std::nth_element(diffPhiC.begin(), diffPhiC.begin()+1, diffPhiC.end(),std::greater<float>());
-       if (diffPhiC[1] > maxDphiC_) return false;
-     }
-
-     return true;
-  }
-
-
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::helixFilterChi2(const HitFlat& hitsf, CandHelix& helix)
-  {
-    auto chisqvec = chi2Helix(hitsf,helix);
-    auto pred   = [&](size_t k) {return chisqvec[k] < maxChi2Filter_;};
-    auto newEnd = std::stable_partition(helix.hits_.begin(), helix.hits_.end(), pred);
-    helix.hits_.erase(newEnd, helix.hits_.end());
-
-    helix.nStrawHits_= 0;
-    for (const auto ih : helix.hits_) helix.nStrawHits_ += hitsf.nsh[ih];
-  }
-
-
-  //---------------------------------------------------------------------------------------------------------------------------
+  // Rebuild the hit list from the whole pool: the best hit per panel with chi2 < MaxChi2Recover
   void RobustMultiHelixFinder::helixRecoverChi2(const HitFlat& hitsf, CandHelix& helix)
   {
     helix.hits_.clear();
     float previousValue(1e6);
 
-    auto chisqvec = chi2Helix(hitsf,helix);
-    for (size_t k=0;k<hitsf.size();++k)
+    chi2Helix(hitsf, helix, maxChi2Recover_, chiAll_);
+    for (size_t k=0; k<hitsf.size(); ++k)
     {
-       if (chisqvec[k] > maxChi2Recover_) continue;
+      if (chiAll_[k] > maxChi2Recover_) continue;
 
-       if (helix.hits_.empty() || hitsf.uid[k] != hitsf.uid[helix.hits_.back()]) {
-          helix.hits_.emplace_back(k);
-          previousValue = chisqvec[k];
-          continue;
-       }
-       if (chisqvec[k] < previousValue){
-          previousValue = chisqvec[k];
-          helix.hits_.back() = k;
-       }
+      if (helix.hits_.empty() || hitsf.uid[k] != hitsf.uid[helix.hits_.back()]) {
+        helix.hits_.emplace_back(k);
+        previousValue = chiAll_[k];
+      } else if (chiAll_[k] < previousValue) {
+        previousValue = chiAll_[k];
+        helix.hits_.back() = k;
+      }
     }
 
-    helix.nStrawHits_= 0;
-    helix.chisq_     = 0;
-    for (const auto ih : helix.hits_) {
-      helix.nStrawHits_ += hitsf.nsh[ih];
-      helix.chisq_      += chisqvec[ih]*hitsf.nsh[ih];
-    }
-    helix.chisq_ /= helix.nStrawHits_;
+    helix.nStrawHits_ = 0;
+    for (const auto ih : helix.hits_) helix.nStrawHits_ += hitsf.nsh[ih];
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  void RobustMultiHelixFinder::fitCircle(const HitFlat& hitsf, CandHelix& helix)
-  {
-    float w_(0),x_(0),x2_(0),x3_(0),y_(0),y2_(0),y3_(0),xy_(0),x2y_(0),xy2_(0);
+  //============================================================================================================================
+  // Helix fit and chi2
+  //============================================================================================================================
 
-    for (const auto ih : helix.hits_)
+  // Weighted fit of the five helix parameters (centre, radius, phase, dphi/dz) to the 2D positions of the candidate hits: a few
+  // Gauss-Newton steps from the current helix. Model point of a hit: (cx + R cos(phi), cy + R sin(phi)) with phi = phi0 + dpdz z.
+  // Each hit has the precision  u u^T/terr^2 + w w^T/werr^2  (u: precise direction, w: wire direction).
+  // Returns false and leaves the helix unchanged if the fit is degenerate or leaves the radius / pitch windows or the helicity.
+  bool RobustMultiHelixFinder::fitHelixGN(const HitFlat& hitsf, CandHelix& helix) const
+  {
+    const size_t n = helix.hits_.size();
+    if (n < 6) return false;
+
+    double zmean(0);
+    for (const auto k : helix.hits_) zmean += hitsf.z[k];
+    zmean /= double(n);                                                // z is centred for the conditioning of the fit
+
+    double cx(helix.x_), cy(helix.y_), R(helix.r_), dp(helix.dpdz_);
+    double ph0 = double(helix.phi0_) + dp*zmean;                       // phase at zmean
+
+    for (unsigned it=0; it<kFitIter; ++it)
     {
-      float w = hitsf.nsh[ih];
-      float x = hitsf.x[ih];
-      float y = hitsf.y[ih];
-      x_   += x*w;
-      x2_  += x*x*w;
-      x3_  += x*x*x*w;
-      y_   += y*w;
-      y2_  += y*y*w;
-      y3_  += y*y*y*w;
-      xy_  += x*y*w;
-      x2y_ += x*x*y*w;
-      xy2_ += x*y*y*w;
-      w_   += w;
+      double N[5][5] = {{0}}, b[5] = {0};
+      for (const auto k : helix.hits_)
+      {
+        const double zc = hitsf.z[k] - zmean;
+        const double ph = ph0 + dp*zc, c = std::cos(ph), s = std::sin(ph);
+        const double rx = hitsf.x[k] - (cx + R*c), ry = hitsf.y[k] - (cy + R*s);
+
+        const double wx = hitsf.vdx[k], wy = hitsf.vdy[k];
+        const double ux = -wy,          uy = wx;
+        const double te2 = double(hitsf.terr[k])*hitsf.terr[k];
+        const double we2 = double(hitsf.werr[k])*hitsf.werr[k];
+        const double P00 = ux*ux/te2 + wx*wx/we2, P01 = ux*uy/te2 + wx*wy/we2, P11 = uy*uy/te2 + wy*wy/we2;
+
+        // d(residual)/d(parameter) for cx, cy, R, phi0, dpdz (residual = hit - model)
+        const double Jx[5] = {-1.0,  0.0, -c,  R*s,  R*zc*s};
+        const double Jy[5] = { 0.0, -1.0, -s, -R*c, -R*zc*c};
+        for (int a=0; a<5; ++a) {
+          const double Pa0 = P00*Jx[a] + P01*Jy[a], Pa1 = P01*Jx[a] + P11*Jy[a];
+          b[a] += Pa0*rx + Pa1*ry;
+          for (int e=a; e<5; ++e) N[a][e] += Pa0*Jx[e] + Pa1*Jy[e];
+        }
+      }
+      for (int a=0; a<5; ++a) for (int e=0; e<a; ++e) N[a][e] = N[e][a];
+
+      // solve N d = -b by Gaussian elimination with partial pivoting
+      double d[5], M[5][6];
+      for (int a=0; a<5; ++a) {for (int e=0; e<5; ++e) M[a][e] = N[a][e]; M[a][5] = -b[a];}
+      for (int col=0; col<5; ++col) {
+        int piv = col;
+        for (int r=col+1; r<5; ++r) if (std::fabs(M[r][col]) > std::fabs(M[piv][col])) piv = r;
+        if (std::fabs(M[piv][col]) < 1e-12) return false;
+        if (piv != col) for (int e=0; e<6; ++e) std::swap(M[piv][e], M[col][e]);
+        for (int r=col+1; r<5; ++r) {
+          const double f = M[r][col]/M[col][col];
+          for (int e=col; e<6; ++e) M[r][e] -= f*M[col][e];
+        }
+      }
+      for (int a=4; a>=0; --a) {
+        double v = M[a][5];
+        for (int e=a+1; e<5; ++e) v -= M[a][e]*d[e];
+        d[a] = v/M[a][a];
+      }
+      cx += d[0]; cy += d[1]; R += d[2]; ph0 += d[3]; dp += d[4];
     }
 
-    float d11 = w_*xy_  - x_*y_;
-    float d20 = w_*x2_  - x_*x_;
-    float d30 = w_*x3_  - x2_*x_;
-    float d21 = w_*x2y_ - x2_*y_;
-    float d02 = w_*y2_  - y_*y_;
-    float d03 = w_*y3_  - y2_*y_;
-    float d12 = w_*xy2_ - x_*y2_;
-    float den = 2*(d20*d02-d11*d11);
-    if (fabs(den) < 1e-9) return;
-    float cx  = ((d30+d12)*d02-(d03+d21)*d11)/den;
-    float cy  = ((d03+d21)*d20-(d30+d12)*d11)/den;
-    float rad = (x2_+y2_-2*cx*x_-2*cy*y_)/w_+cx*cx+cy*cy;
+    if (!(R > minRadCircle_ && R < maxRadCircle_)) return false;
+    if (!pitchOK(dp) || (dp > 0) != (helix.dpdz_ > 0)) return false;
 
-    helix.x_ = cx;
-    helix.y_ = cy;
-    helix.r_ = sqrtf(rad);
+    helix.x_ = cx; helix.y_ = cy; helix.r_ = R; helix.dpdz_ = dp; helix.phi0_ = ph0 - dp*zmean;
+    return true;
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  float RobustMultiHelixFinder::helixCalcChi2(const HitFlat& hitsf, CandHelix& helix)
+  // chi2 of every hit of hitsf for the helix hypothesis (gate: see HelixChi2)
+  void RobustMultiHelixFinder::chi2Helix(const HitFlat& hitsf, const CandHelix& helix, float chiCut, std::vector<float>& chisqvec) const
   {
-    auto chisqvec = chi2Helix(hitsf,helix);
-
-    float sum(0);
-    for (auto k : helix.hits_) {sum += chisqvec[k]*hitsf.nsh[k]; }
-    return sum/helix.nStrawHits_;
+    const HelixChi2 chi2(helix, resCRad_, resCPerp_);
+    chisqvec.resize(hitsf.size());
+    for (size_t k = 0; k < hitsf.size(); ++k) chisqvec[k] = chi2(hitsf, k, chiCut).total();
   }
 
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  // One-step gradient descent to find best helix parameters
-  void RobustMultiHelixFinder::refineHelix(HitFlat& hitsf, CandHelix& helix)
+  // Mean chi2 per straw hit of the hits of the candidate: along the wire and across it
+  HitChi2 RobustMultiHelixFinder::helixChi2(const HitFlat& hitsf, const CandHelix& helix) const
   {
-    std::vector<float> val;
-    std::vector<float> dispX{0.0f, -0.1f, 0.1f,  0.0f, 0.0f, 0.1f};
-    std::vector<float> dispY{0.0f,  0.0f, 0.0f, -0.1f, 0.1f, 0.1f};
-
-    CandHelix thelix(helix);
-    for (size_t i=0;i<dispX.size();++i){
-       float centerX = helix.x_ + dispX[i];
-       float centerY = helix.y_ + dispY[i];
-
-       float radius(0);
-       for (const auto k : helix.hits_){
-         float dx = (hitsf.x[k]-centerX);
-         float dy = (hitsf.y[k]-centerY);
-         radius += (dx*dx+dy*dy);
-       }
-       radius = sqrtf(radius/helix.hits_.size());
-
-       thelix.x_ = centerX;
-       thelix.y_ = centerY;
-       thelix.r_ = radius;
-
-       // There is no need to recalculate phiC as the values are essentially constant,
-       // the Hessian is well approximated by just changing the radius and position of the helices
-       val.push_back(helixCalcChi2(hitsf,thelix));
+    const HelixChi2 chi2(helix, resCRad_, resCPerp_);
+    HitChi2 sum;
+    for (const auto k : helix.hits_) {
+      const HitChi2 c = chi2(hitsf, k);
+      sum.wire  += c.wire *hitsf.nsh[k];
+      sum.trans += c.trans*hitsf.nsh[k];
     }
-
-    //Calculate Hessian entries
-    float d2fx  = (val[2]+val[1]-2*val[0])/0.01;
-    float d2fy  = (val[4]+val[3]-2*val[0])/0.01;
-    float d2fxy = (val[5]-val[2]-val[4]+val[0])/0.01; //fast approximation
-    float dfx   = (val[2]-val[0])/0.1;
-    float dfy   = (val[4]-val[0])/0.1;
-    float det   = d2fx*d2fy-d2fxy*d2fxy;
-    if (fabs(det) <1e-9) return;
-
-    float h11 = d2fy/det;
-    float h22 = d2fx/det;
-    float h12 = -d2fxy/det;
-    float dx = h11*dfx+h12*dfy;
-    float dy = h12*dfx+h22*dfy;
-    if (fabs(dx) > helix.r_ || fabs(dy) > helix.r_) return;
-
-    helix.x_ -= dx;
-    helix.y_ -= dy;
-
-    float radius(0);
-    for (const auto idx : helix.hits_){
-      float dx = (hitsf.x[idx]-helix.x_);
-      float dy = (hitsf.y[idx]-helix.y_);
-      radius  += (dx*dx+dy*dy);
-    }
-    helix.r_ = sqrtf(radius/helix.hits_.size());
-
-    for (size_t n=0; n<hitsf.size(); ++n) hitsf.phiC[n] = polyAtan2(hitsf.y[n] - helix.y_, hitsf.x[n] - helix.x_);
-    LSFitter zphiFitter;
-    fillPhiZFitter(hitsf,helix,zphiFitter);
-    helix.dpdz_ = zphiFitter.fa();
-    helix.phi0_ = zphiFitter.fb();
+    const float n = std::max(helix.nStrawHits_, 1u);
+    return {sum.wire/n, sum.trans/n};
   }
 
 
-
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Estimate time parameters dzdt and t0 with error
-  void RobustMultiHelixFinder::calcTimeProp(const HitFlat& hitsf, CandHelix& helix)
+  // Time parameters of the candidate: the weighted straight line t = t0 + dtdz z through the hits (weight 1/time variance of the
+  // ComboHit). chi2 is per degree of freedom; the errors are the formal errors scaled by the fit quality (sqrt(chi2)): the dt/dz
+  // error, and the error of t0 (time at z=0).
+  void RobustMultiHelixFinder::fitTimeZ(const HitFlat& hitsf, CandHelix& helix) const
   {
     LSFitter ztFitter;
-    for (const auto& k : helix.hits_) ztFitter.add(hitsf.z[k], hitsf.t[k],hitsf.nsh[k]);
-    helix.dzdt_ = ztFitter.fa();
-    helix.t0_   = ztFitter.fb();
+    for (const auto k : helix.hits_) ztFitter.add(hitsf.z[k], hitsf.t[k], hitsf.twei[k]);
 
-    float s2(0),szb2(0),sn(0),zbar(ztFitter.xbar());
-    for (const auto& k : helix.hits_)
+    TimeFit& tf = helix.time_;
+    tf.dtdz = ztFitter.fa();
+    tf.t0   = ztFitter.fb();
+    if (helix.nComboHits() < 3) return;
+
+    float chi2(0), szz(0);
+    const float zbar = ztFitter.xbar();
+    for (const auto k : helix.hits_)
     {
-      float dz = hitsf.z[k] - zbar;
-      float s  = helix.t0_ + hitsf.z[k]*helix.dzdt_ - hitsf.t[k];
-      s2      += s*s*hitsf.nsh[k];
-      szb2    += dz*dz*hitsf.nsh[k];
-      sn      += hitsf.nsh[k];
+      const float res = tf.t0 + hitsf.z[k]*tf.dtdz - hitsf.t[k];
+      const float dz  = hitsf.z[k] - zbar;
+      chi2 += res*res*hitsf.twei[k];
+      szz  += dz*dz  *hitsf.twei[k];
     }
-    if (sn<2) return;
-    s2 /= (sn-2);
-
-    helix.t0Err_= sqrtf((zbar*zbar/szb2+1.0/sn)*s2);
-    helix.dzdtErr_ = sqrtf(s2/szb2);
+    tf.chi2     = chi2/float(helix.nComboHits() - 2);
+    tf.dtdzErr  = std::sqrt(tf.chi2/szz);
+    tf.t0Err    = std::sqrt(tf.chi2*(zbar*zbar/szz + 1.0f/ztFitter.sumw()));
   }
 
 
+  // Check the associated calorimeter cluster against the full helix: time and position at the cluster z. The tolerances grow
+  // (up to x3) for candidates with fewer than CaloClusterRefN straw hits. A cluster that fails is dropped from the candidate.
+  void RobustMultiHelixFinder::checkCaloHitChi2(const CaloCluHits& caloHits, CandHelix& helix) const
+  {
+    if (helix.caloIdx_ == NO_CALO) return;
+    const auto& caloHit = caloHits[helix.caloIdx_];
 
-  //---------------------------------------------------------------------------------------------------------------------------
-  // Print me!
+    float csc = 1.0f;
+    if (ccRefN_ > 0.f && helix.nStrawHits_ > 0 && helix.nStrawHits_ < ccRefN_) csc = std::min(3.0f, ccRefN_/float(helix.nStrawHits_));
+
+    const float deltaTime = helix.time_.dtdz*caloHit.z_ + helix.time_.t0 - caloHit.t_;
+    if (std::fabs(deltaTime) > ccmaxDT_*csc) {helix.caloIdx_ = NO_CALO; return;}
+
+    float phiAtZ = caloHit.z_*helix.dpdz_ + helix.phi0_;
+    float s, c;
+    polySinCos(phiAtZ, s, c);
+    float cx  = helix.x_ + helix.r_*c;
+    float cy  = helix.y_ + helix.r_*s;
+    float cr2 = cx*cx + cy*cy;
+
+    // the helix may cross the calorimeter radius inside the calorimeter: advance along the helix until it is outside
+    for (int niter = 0; cr2 < ccRmin2_ && niter < 10; ++niter) {
+      phiAtZ += 20*helix.dpdz_;
+      polySinCos(phiAtZ, s, c);
+      cx  = helix.x_ + helix.r_*c;
+      cy  = helix.y_ + helix.r_*s;
+      cr2 = cx*cx + cy*cy;
+    }
+
+    const float dhx  = caloHit.x_ - (helix.x_ + helix.r_*c);
+    const float dhy  = caloHit.y_ - (helix.y_ + helix.r_*s);
+    const float chi2 = (dhx*dhx + dhy*dhy)/(caloHit.xyerr2_*csc*csc);
+    if (chi2 > ccmaxChi2_) helix.caloIdx_ = NO_CALO;
+  }
+
+
+  //============================================================================================================================
+  // Diagnostics
+  //============================================================================================================================
+
   void RobustMultiHelixFinder::printHelix(const HelixSeed& helix)
   {
     std::cout<<"Helicity   "<<Helicity::name(helix.helix().helicity())<<std::endl;
@@ -1088,74 +1164,62 @@ namespace mu2e {
     std::cout<<std::endl;
   }
 
-  //--------------------------------------------------------------------------------------------------------------
-  // Diagnosis
+
   void RobustMultiHelixFinder::fillDiag(mapHelix& helcols, const ComboHitCollection& chcol)
   {
     data_.iev_ = iev_;
-
     data_.Nch_ = chcol.size();
-    for (unsigned ich=0; ich<chcol.size();++ich)
+
+    std::map<StrawHitIndex,int> firstHit;                  // index(0) of a ComboHit -> its position in the collection
+    for (unsigned ich=0; ich<chcol.size(); ++ich)
     {
-       data_.chTime_[ich] = chcol[ich].correctedTime();
-       data_.chX_[ich]    = chcol[ich].pos().x();
-       data_.chY_[ich]    = chcol[ich].pos().y();
-       data_.chZ_[ich]    = chcol[ich].pos().z();
-       data_.chRad_[ich]  = sqrtf(data_.chX_[ich]*data_.chX_[ich]+data_.chY_[ich]*data_.chY_[ich]);
-       data_.chPhi_[ich]  = chcol[ich].pos().phi();
-       data_.chNhit_[ich] = chcol[ich].nStrawHits();
-       data_.chUId_[ich]  = chcol[ich].strawId().uniquePanel();
-       data_.chTerr_[ich] = chcol[ich].posRes(StrawHitPosition::trans);
-       data_.chWerr_[ich] = chcol[ich].posRes(StrawHitPosition::wire);
-       data_.chWDX_[ich]  = chcol[ich].uDir2D().x();
-       data_.chWDY_[ich]  = chcol[ich].uDir2D().y();
+      data_.chTime_[ich] = chcol[ich].correctedTime();
+      data_.chSel_[ich]  = chcol[ich].flag().hasAllProperties(winHitSel_) && !chcol[ich].flag().hasAnyProperty(winBkgMask_);
+      data_.chX_[ich]    = chcol[ich].pos().x();
+      data_.chY_[ich]    = chcol[ich].pos().y();
+      data_.chZ_[ich]    = chcol[ich].pos().z();
+      data_.chRad_[ich]  = std::sqrt(data_.chX_[ich]*data_.chX_[ich]+data_.chY_[ich]*data_.chY_[ich]);
+      data_.chPhi_[ich]  = chcol[ich].pos().phi();
+      data_.chNhit_[ich] = chcol[ich].nStrawHits();
+      data_.chUId_[ich]  = chcol[ich].strawId().uniquePanel();
+      data_.chTerr_[ich] = chcol[ich].posRes(StrawHitPosition::trans);
+      data_.chWerr_[ich] = chcol[ich].posRes(StrawHitPosition::wire);
+      data_.chWDX_[ich]  = chcol[ich].uDir2D().x();
+      data_.chWDY_[ich]  = chcol[ich].uDir2D().y();
+      data_.chEdep_[ich] = chcol[ich].energyDep();
 
-       std::vector<StrawHitIndex> strawHitIdxs;
-       chcol.fillStrawHitIndices(ich,strawHitIdxs);
-       data_.chStrawId_.push_back(strawHitIdxs);
+      std::vector<StrawHitIndex> strawHitIdxs;
+      chcol.fillStrawHitIndices(ich,strawHitIdxs);
+      data_.chStrawId_.push_back(strawHitIdxs);
+      firstHit.emplace(chcol[ich].index(0), int(ich));                // emplace keeps the first one
     }
 
-    for (const auto& helix : *helcols[Helicity::poshel]){
-      std::vector<int> hhits;
-      for (auto hi : helix.hits()){
-        for (size_t j=0;j<chcol.size();++j){
-          if (hi.index(0)==chcol[j].index(0)) {hhits.push_back(j); break;}
+    auto fillHelices = [&](const Helicity& hel, int helSign)
+    {
+      const auto itcol = helcols.find(hel);
+      if (itcol == helcols.end() || !itcol->second) return;           // this helicity may not be configured
+      for (const auto& helix : *itcol->second) {
+        std::vector<int> hhits;
+        for (const auto& hi : helix.hits()) {
+          const auto it = firstHit.find(hi.index(0));
+          if (it != firstHit.end()) hhits.push_back(it->second);
         }
+        data_.helhel_[data_.Nhel_]  = helSign;
+        data_.helrad_[data_.Nhel_]  = helix.helix().radius();
+        data_.helrcen_[data_.Nhel_] = helix.helix().rcent();
+        data_.helfcen_[data_.Nhel_] = helix.helix().fcent();
+        data_.hellam_[data_.Nhel_]  = helix.helix().lambda();
+        data_.helfz0_[data_.Nhel_]  = helix.helix().fz0();
+        data_.heldzdt_[data_.Nhel_] = helix.helix().chi2dXY();   // the ntuple branch name is historical: it holds the helix chi2
+        data_.helnhi_[data_.Nhel_]  = hhits.size();
+        data_.helchi2_[data_.Nhel_] = helix.helix().chi2dZPhi();
+        data_.helhits_.push_back(hhits);
+        ++data_.Nhel_;
       }
-      data_.helhel_[data_.Nhel_]  = 1;
-      data_.helrad_[data_.Nhel_]  = helix.helix().radius();
-      data_.helrcen_[data_.Nhel_] = helix.helix().rcent();
-      data_.helfcen_[data_.Nhel_] = helix.helix().fcent();
-      data_.hellam_[data_.Nhel_]  = helix.helix().lambda();
-      data_.helfz0_[data_.Nhel_]  = helix.helix().fz0();
-      data_.heldzdt_[data_.Nhel_] = helix.helix().chi2dXY();
-      data_.helnhi_[data_.Nhel_]  = hhits.size();
-      data_.helchi2_[data_.Nhel_] = helix.helix().chi2dZPhi();
-      data_.helhits_.push_back(hhits);
-      ++data_.Nhel_;
-   }
-
-   for (const auto& helix : *helcols[Helicity::neghel]){
-      std::vector<int> hhits;
-      for (auto hi : helix.hits()){
-        for (size_t j=0;j<chcol.size();++j){
-          if (hi.index(0)==chcol[j].index(0)) {hhits.push_back(j); break;}
-        }
-      }
-      data_.helhel_[data_.Nhel_]  = -1;
-      data_.helrad_[data_.Nhel_]  = helix.helix().radius();
-      data_.helrcen_[data_.Nhel_] = helix.helix().rcent();
-      data_.helfcen_[data_.Nhel_] = helix.helix().fcent();
-      data_.hellam_[data_.Nhel_]  = helix.helix().lambda();
-      data_.helfz0_[data_.Nhel_]  = helix.helix().fz0();
-      data_.heldzdt_[data_.Nhel_] = helix.helix().chi2dXY();
-      data_.helnhi_[data_.Nhel_]  = hhits.size();
-      data_.helchi2_[data_.Nhel_] = helix.helix().chi2dZPhi();
-      data_.helhits_.push_back(hhits);
-      ++data_.Nhel_;
-    }
+    };
+    fillHelices(Helicity::poshel,  1);
+    fillHelices(Helicity::neghel, -1);
   }
-
 
 }
 

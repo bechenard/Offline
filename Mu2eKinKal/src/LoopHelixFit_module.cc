@@ -14,6 +14,8 @@
 #include "art/Framework/Principal/Event.h"
 #include "art/Framework/Principal/Run.h"
 #include "art/Framework/Principal/Handle.h"
+#include "art_root_io/TFileService.h"
+#include "TTree.h"
 // conditions
 #include "Offline/GlobalConstantsService/inc/GlobalConstantsHandle.hh"
 #include "Offline/ProditionsService/inc/ProditionsHandle.hh"
@@ -133,6 +135,7 @@ namespace mu2e {
     fhicl::OptionalAtom<double> slopeSigThreshold{ Name("SlopeSigThreshold"), Comment("Input helix seed slope significance threshold to assume the direction")};
     fhicl::OptionalAtom<std::string> fitDirection { Name("FitDirection"), Comment("Particle direction to fit, either \"upstream\" or \"downstream\"")};
     fhicl::Atom<bool> pdgCharge { Name("UsePDGCharge"), Comment("Use particle charge from fitParticle")};
+    fhicl::Atom<bool> dumpFits { Name("DumpFits"), Comment("Write a TTree (TFileService, directory <label>) with one row per saved fit: input helix and fit result"), false };
     fhicl::OptionalTable<HelixMaskConfig> HelixMask { Name("HelixMask"), Comment("Selections applied to input helices")};
   };
 
@@ -140,6 +143,7 @@ namespace mu2e {
     public:
       using Parameters = art::EDProducer::Table<LoopHelixFitConfig>;
       explicit LoopHelixFit(const Parameters& settings);
+      void beginJob() override;
       void beginRun(art::Run& run) override;
       void produce(art::Event& event) override;
       void endJob() override;
@@ -152,6 +156,7 @@ namespace mu2e {
       std::vector<TrkFitDirection::FitDirection> chooseHelixDir(HelixSeed const& hseed) const;
       std::unique_ptr<KKTRK> fitTrack(art::Event& event, HelixSeed const& hseed, const TrkFitDirection fdir, const PDGCode::type fitpart);
       void print_track_info(const KalSeed& kkseed, const KKTRK& ktrk) const;
+      void fillDump(art::Event const& event, HelixSeed const& hseed, unsigned icol, size_t iseed, KalSeed const& kkseed, TrkFitDirection fdir, bool ambiguous);
 
       // data payload
       std::vector<art::ProductToken<HelixSeedCollection>> hseedCols_;
@@ -168,6 +173,17 @@ namespace mu2e {
       bool useHelixSlope_; //use the helix slope estimate to decide the fit direction
       TrkFitDirection fdir_;
       bool usePDGCharge_; // use the pdg particle charge: otherwise use the helicity and direction to determine the charge
+      // optional diagnostic tree: one row per saved fit (an input helix without a row was skipped or its fit failed)
+      struct DumpRow {
+        int run=0, subrun=0, event=0, icol=0, iseed=0, dir=0, amb=0;                              // identification: icol/iseed locate the input helix
+        int h_hel=0, h_ncombo=0, h_nstraw=0, h_calo=0;                                              // input helix
+        float h_p=0, h_rad=0, h_lam=0, h_chi2xy=0, h_chi2zphi=0, h_t0=0, h_t0err=0, h_slope=0, h_slopesig=0;
+        int f_pdg=0, f_nact=0, f_nall=0, f_calo=0, f_ndof=0, f_nseg=0;                              // fit
+        float f_chi2=0, f_con=0, f_t0=0, f_t0err=0, f_mom=0, f_momerr=0, f_pz=0;
+      };
+      bool dump_;
+      TTree* dtree_ = nullptr;
+      DumpRow row_;
       KKFIT kkfit_; // fit helper
       DMAT seedcov_; // seed covariance matrix
       double mass_; // particle mass
@@ -198,6 +214,7 @@ namespace mu2e {
     fpart_(static_cast<PDGCode::type>(settings().modSettings().fitParticle())),
     useHelixSlope_(settings().slopeSigThreshold(slopeSigThreshold_)),
     usePDGCharge_(settings().pdgCharge()),
+    dump_(settings().dumpFits()),
     kkfit_(settings().kkfitSettings()),
     config_(Mu2eKinKal::makeConfig(settings().fitSettings())),
     exconfig_(Mu2eKinKal::makeConfig(settings().extSettings())),
@@ -244,6 +261,20 @@ namespace mu2e {
         {minHelixP_ = settings().HelixMask()->minHelixP().value();}
       }
     }
+
+  void LoopHelixFit::beginJob() {
+    if(!dump_) return;
+    art::ServiceHandle<art::TFileService> tfs;
+    dtree_ = tfs->make<TTree>("fits","LoopHelixFit: one row per saved fit");
+    auto br = [this](const char* name, auto& v) { dtree_->Branch(name, &v); };
+    br("run",row_.run); br("subrun",row_.subrun); br("event",row_.event); br("icol",row_.icol); br("iseed",row_.iseed); br("dir",row_.dir); br("amb",row_.amb);
+    br("h_hel",row_.h_hel); br("h_ncombo",row_.h_ncombo); br("h_nstraw",row_.h_nstraw); br("h_calo",row_.h_calo);
+    br("h_p",row_.h_p); br("h_rad",row_.h_rad); br("h_lam",row_.h_lam); br("h_chi2xy",row_.h_chi2xy); br("h_chi2zphi",row_.h_chi2zphi);
+    br("h_t0",row_.h_t0); br("h_t0err",row_.h_t0err); br("h_slope",row_.h_slope); br("h_slopesig",row_.h_slopesig);
+    br("f_pdg",row_.f_pdg); br("f_nact",row_.f_nact); br("f_nall",row_.f_nall); br("f_calo",row_.f_calo); br("f_ndof",row_.f_ndof); br("f_nseg",row_.f_nseg);
+    br("f_chi2",row_.f_chi2); br("f_con",row_.f_con); br("f_t0",row_.f_t0); br("f_t0err",row_.f_t0err);
+    br("f_mom",row_.f_mom); br("f_momerr",row_.f_momerr); br("f_pz",row_.f_pz);
+  }
 
   void LoopHelixFit::beginRun(art::Run& run) {
     // setup things that rely on data related to beginRun
@@ -385,7 +416,7 @@ namespace mu2e {
     auto KalSeedCollectionPID = event.getProductID<KalSeedCollection>();
     auto KalSeedCollectionGetter = event.productGetter(KalSeedCollectionPID);
     // find the helix seed collections
-    unsigned nseed(0);
+    unsigned nseed(0), icol(0);
     for (auto const& hseedtag : hseedCols_) {
       auto const& hseedcol_h = event.getValidHandle<HelixSeedCollection>(hseedtag);
       auto const& hseedcol = *hseedcol_h;
@@ -421,6 +452,7 @@ namespace mu2e {
           // convert to seed output format
           auto kkseed = kkfit_.createSeed(*ktrk,fitflag,*calo_h,*nominalTracker_h,*trackerstatus);
           if(print_>0) print_track_info(kkseed, *ktrk);
+          if(dump_) fillDump(event, hseed, icol, iseed, kkseed, TrkFitDirection(helix_dir), undefined_dir);
           kkseedcol->push_back(kkseed);
           // fill assns with the helix seed
           auto kseedptr = art::Ptr<KalSeed>(KalSeedCollectionPID,kkseedcol->size()-1,KalSeedCollectionGetter);
@@ -432,6 +464,7 @@ namespace mu2e {
           if(helix_dir == TrkFitDirection::FitDirection::upstream  ) ++nUpstream_;
         } //end track fit result loop
       } //end helix seed loop
+      ++icol;
     } //end helix colllection loop
 
     // put the output products into the event
@@ -545,6 +578,34 @@ namespace mu2e {
             kseg.mom(), kseg.momerr());
       }
     }
+  }
+
+  // One row of the diagnostic tree: the input helix (momentum from the radius and pitch at the field at its centre) and the fit result
+  void LoopHelixFit::fillDump(art::Event const& event, HelixSeed const& hseed, unsigned icol, size_t iseed, KalSeed const& kkseed, TrkFitDirection fdir, bool ambiguous) {
+    auto const& helix = hseed.helix();
+    const double bz = kkbf_->fieldVect(VEC3(helix.centerx(), helix.centery(), Mu2eKinKal::zMid(hseed.hits()))).Z();
+    auto& r = row_;
+    r.run = event.run(); r.subrun = event.subRun(); r.event = event.event();
+    r.icol = icol; r.iseed = iseed; r.dir = static_cast<int>(fdir.dzdt()); r.amb = ambiguous;
+
+    r.h_hel = helix.helicity().value(); r.h_ncombo = hseed.hits().size();
+    r.h_nstraw = 0; for(auto const& ch : hseed.hits()) r.h_nstraw += ch.nStrawHits();
+    r.h_calo = hseed.timeCluster().isNonnull() && hseed.caloCluster().isNonnull();
+    r.h_p = std::fabs(helix.momentum()*bz*0.3); r.h_rad = helix.radius(); r.h_lam = helix.lambda();
+    r.h_chi2xy = helix.chi2dXY(); r.h_chi2zphi = helix.chi2dZPhi();
+    r.h_t0 = hseed.t0().t0(); r.h_t0err = hseed.t0().t0Err();
+    r.h_slope = hseed.recoDir().slope(); r.h_slopesig = hseed.recoDir().slopeSig();
+
+    r.f_pdg = kkseed.particle(); r.f_nact = kkseed.nHits(); r.f_nall = kkseed.nHits(false); r.f_calo = kkseed.hasCaloCluster();
+    r.f_chi2 = kkseed.chisquared(); r.f_ndof = kkseed.nDOF(); r.f_con = kkseed.fitConsistency();
+    r.f_t0 = kkseed.t0Val(); r.f_t0err = std::sqrt(kkseed.t0Var()); r.f_nseg = kkseed.segments().size();
+    r.f_mom = r.f_momerr = r.f_pz = 0;
+    if(!kkseed.segments().empty()){
+      double t0(0);
+      auto iseg = kkseed.t0Segment(t0);   // the fit segment at the track t0
+      r.f_mom = iseg->mom(); r.f_momerr = iseg->momerr(); r.f_pz = iseg->momentum3().Z();
+    }
+    dtree_->Fill();
   }
 
   void LoopHelixFit::endJob() {

@@ -207,8 +207,6 @@ namespace mu2e {
       ++nProcess_;
       if (nProcess_%10==0 && diagLevel_ > 0) std::cout<<"Processing event from CaloNNDiag =  "<<nProcess_ <<std::endl;
 
-      double _mbtime = GlobalConstantsHandle<PhysicsParams>()->getNominalDRPeriod();
-
       //Handle to the calorimeter
       art::ServiceHandle<GeometryService> geom;
       if (!geom->hasElement<Calorimeter>() ) return;
@@ -223,24 +221,8 @@ namespace mu2e {
       //Calorimeter clusters
       art::Handle<CaloClusterCollection> caloClustersHandle;
       event.getByLabel(caloClusterTag_, caloClustersHandle);
-      if (!caloClustersHandle.isValid()) return;
+      //if (!caloClustersHandle.isValid()) return;
       const CaloClusterCollection& caloClusters(*caloClustersHandle);
-
-      //Virtual detector hits
-      art::Handle<StepPointMCCollection> vdhits;
-      event.getByLabel(virtualDetectorTag_,vdhits);
-
-      //Calo digi truth assignment
-      art::Handle<CaloHitMCTruthAssn> caloDigiTruthHandle;
-      event.getByLabel(caloHitTruthTag_, caloDigiTruthHandle);
-      if (!caloDigiTruthHandle.isValid()) return;
-      const CaloHitMCTruthAssn& caloDigiTruth(*caloDigiTruthHandle);
-
-      //Calo cluster truth assignment
-      art::Handle<CaloClusterMCTruthAssn> caloClusterTruthHandle;
-      event.getByLabel(caloClusterTruthTag_, caloClusterTruthHandle);
-      if (!caloClusterTruthHandle.isValid()) return;
-      const CaloClusterMCTruthAssn& caloClusterTruth(*caloClusterTruthHandle);
 
 
       //SELECT EVENTS WITH AT LEAST A CLUSTER ABOVE MINCLUENERGY_
@@ -249,20 +231,6 @@ namespace mu2e {
          if (cluster.energyDep()>minCluEnergy_) {select=true; break;}
       }
       if (!select) return;
-
-
-
-      std::map<art::Ptr<SimParticle>, const StepPointMC*> vdMap;
-      if (vdhits.isValid())
-      {
-         for (auto iter=vdhits->begin(), ie=vdhits->end(); iter!=ie; ++iter)
-         {
-            const StepPointMC& hit = *iter;
-            if (hit.volumeId()<VirtualDetectorId::EMC_Disk_0_SurfIn || hit.volumeId()>VirtualDetectorId::EMC_Disk_1_EdgeOut) continue;
-            vdMap[hit.simParticle()] = &hit;
-         }
-      }
-
 
        //--------------------------  Start --------------------------------
        _evt = event.id().event();
@@ -281,22 +249,6 @@ namespace mu2e {
            const CaloHit& hit            = CaloHits.at(ic);
            int diskId                    = cal.crystal(hit.crystalID()).diskID();
            CLHEP::Hep3Vector crystalPos  = cal.mu2eToDiskFF(diskId,cal.crystal(hit.crystalID()).position());  //in disk FF frame
-
-           //Find the caloDigiMC in the truth map
-           auto itMC = caloDigiTruth.begin();
-           while (itMC != caloDigiTruth.end()) {if (itMC->first.get() == &hit) break; ++itMC;}
-           unsigned nCrySims = (itMC != caloDigiTruth.end()) ? itMC->second->nParticles() : 0;
-
-           bool isConversion(false);
-           if (nCrySims>0)
-           {
-              for (auto& edep : itMC->second->energyDeposits())
-              {
-                 auto parent(edep.sim());
-                 while (parent->hasParent()) parent = parent->parent();
-                 if (parent->genParticle() && parent->genParticle()->generatorId().isConversion() ) isConversion=true;
-              }
-           }
 
            constexpr float invalid(999.0);
            float cryT1(invalid),cryT2(invalid),cryT1Err(invalid),cryT2Err(invalid);
@@ -323,36 +275,6 @@ namespace mu2e {
            cryPosX_[nHits_]      = crystalPos.x();
            cryPosY_[nHits_]      = crystalPos.y();
            cryPosZ_[nHits_]      = crystalPos.z();
-           cryConv_[nHits_]      = isConversion ? 1 : 0;
-
-           std::vector<int> sId,sPdg,sCr;
-           std::vector<float>st,sed,sm,stx,sty,stz;
-           for (unsigned i=0;i< nCrySims;++i)
-           {
-               const auto& eDepMC = itMC->second->energyDeposit(i);
-
-               auto parent(eDepMC.sim());
-               while (parent->hasParent()) parent = parent->parent();
-
-               sId.push_back(eDepMC.sim()->id().asInt());
-               sPdg.push_back(eDepMC.sim()->pdgId());
-               sCr.push_back(eDepMC.sim()->creationCode());
-               sm.push_back(eDepMC.momentumIn());
-               sed.push_back(eDepMC.energyDep());
-               st.push_back(eDepMC.time());
-               stx.push_back(parent->startPosition().x());
-               sty.push_back(parent->startPosition().y());
-               stz.push_back(parent->startPosition().z());
-           }
-           crySimId_.push_back(sId);
-           crySimPdgId_.push_back(sPdg);
-           crySimCrCode_.push_back(sCr);
-           crySimMom_.push_back(sm);
-           crySimEdep_.push_back(sed);
-           crySimTime_.push_back(st);
-           crySimStartX_.push_back(stx);
-           crySimStartY_.push_back(sty);
-           crySimStartZ_.push_back(stz);
 
            ++nHits_;
        }
@@ -374,23 +296,6 @@ namespace mu2e {
 
           ClusterUtils cluUtil(cal, cluster);
 
-          auto itMC = caloClusterTruth.begin();
-          while (itMC != caloClusterTruth.end()) {if (itMC->first.get() == &cluster) break; ++itMC;}
-          const auto eDepMCs = (itMC != caloClusterTruth.end()) ? itMC->second->energyDeposits() : std::vector<CaloEDepMC>{};
-
-          bool isConv(false);
-          if (itMC != caloClusterTruth.end()){
-             for (auto& edep : itMC->second->energyDeposits()){
-                if (edep.sim()->creationCode() == ProcessCode::mu2eCeMinusEndpoint ||
-                    edep.sim()->creationCode() == ProcessCode::mu2eCePlusEndpoint ||
-                    edep.sim()->creationCode() == ProcessCode::mu2eCeMinusLeadingLog ||
-                    edep.sim()->creationCode() == ProcessCode::mu2eCePlusLeadingLog){
-                  isConv = true;
-                  break;
-                }
-             }
-          }
-
           const CaloHit& seedHit    = CaloHits.at(cryList[0]);
           CLHEP::Hep3Vector seedPos = cal.mu2eToDiskFF(cluster.diskID(),cal.crystal(seedHit.crystalID()).position());
 
@@ -410,93 +315,10 @@ namespace mu2e {
           cluE25_[nCluster_]       = cluUtil.e25();
           cluSecMom_[nCluster_]    = cluUtil.secondMoment();
           cluSplit_[nCluster_]     = cluster.isSplit();
-          cluConv_[nCluster_]      = isConv;//ic == icMCIdx;
           cluList_.push_back(cryList);
 
-
-          std::vector<int> sId,sPdg,sCr;
-          std::vector<float>st,sed,sm,sm2,spx,spy,spz,stx,sty,stz;
-          for (unsigned i=0;i< eDepMCs.size();++i)
-          {
-              const auto& eDepMC = eDepMCs[i];
-              art::Ptr<SimParticle> sim = eDepMC.sim();
-
-              art::Ptr<SimParticle> smother(sim);
-              while (smother->hasParent() && !smother->genParticle() ) smother = smother->parent();
-
-              double simMom(-1);
-              CLHEP::Hep3Vector simPos(0,0,0);
-              auto vdMapEntry = vdMap.find(sim);
-              if (vdMapEntry != vdMap.end())
-              {
-                 simMom = vdMapEntry->second->momentum().mag();
-                 simPos = cal.mu2eToDiskFF(cluster.diskID(), vdMapEntry->second->position());
-              }
-
-              sId.push_back(sim->id().asInt());
-              sPdg.push_back(sim->pdgId());
-              sCr.push_back(sim->creationCode());
-              st.push_back(eDepMC.time());
-              sed.push_back(eDepMC.energyDep());
-              sm.push_back(eDepMC.momentumIn());
-              sm2.push_back(simMom);
-              spx.push_back(simPos.x()); // in disk FF frame
-              spy.push_back(simPos.y());
-              spz.push_back(simPos.z());
-              stx.push_back(sim->startPosition().x()); // in disk FF frame
-              sty.push_back(sim->startPosition().y());
-              stz.push_back(sim->startPosition().z());
-           }
-           cluSimId_.push_back(sId);
-           cluSimPdgId_.push_back(sPdg);
-           cluSimCrCode_.push_back(sCr);
-           cluSimMom_.push_back(sm);
-           cluSimMom2_.push_back(sm2);
-           cluSimEdep_.push_back(sed);
-           cluSimTime_.push_back(st);
-           cluSimPosX_.push_back(spx);
-           cluSimPosY_.push_back(spy);
-           cluSimPosZ_.push_back(spz);
-           cluSimStartX_.push_back(stx);
-           cluSimStartY_.push_back(sty);
-           cluSimStartZ_.push_back(stz);
-
-           ++nCluster_;
+          ++nCluster_;
        }
-
-
-       //--------------------------  Do virtual detectors --------------------------------
-       //73/74/77/78 front back inner outer edges disk 0
-       //75/76/79/80 front back inner outer edges disk 1
-       nVd_ = 0;
-       if (vdhits.isValid())
-       {
-           for (auto iter=vdhits->begin(), ie=vdhits->end(); iter!=ie; ++iter)
-             {
-               const StepPointMC& hit = *iter;
-
-               if ( (hit.volumeId()<VirtualDetectorId::EMC_Disk_0_SurfIn || hit.volumeId()>VirtualDetectorId::EMC_Disk_1_EdgeOut)
-                     && hit.volumeId() != VirtualDetectorId::TT_Back) continue;
-
-                  double hitTime         = fmod(hit.time(),_mbtime);
-
-               CLHEP::Hep3Vector VDPos = cal.mu2eToTracker(hit.position());
-
-               vdId_[nVd_]     = hit.volumeId();
-               vdPdgId_[nVd_]  = hit.simParticle()->pdgId();
-               vdGenId_[nVd_]  = (hit.simParticle()->genParticle()) ? hit.simParticle()->genParticle()->generatorId().id() : -1;
-               vdTime_[nVd_]   = hitTime;
-               vdPosX_[nVd_]   = VDPos.x(); //tracker frame
-               vdPosY_[nVd_]   = VDPos.y();
-               vdPosZ_[nVd_]   = VDPos.z();
-               vdMom_[nVd_]    = hit.momentum().mag();
-               vdMomX_[nVd_]   = hit.momentum().x();
-               vdMomY_[nVd_]   = hit.momentum().y();
-               vdMomZ_[nVd_]   = hit.momentum().z();
-               vdGenIdx_[nVd_] = hit.simParticle()->generatorIndex();
-               ++nVd_;
-             }
-         }
 
         Ntup_->Fill();
 

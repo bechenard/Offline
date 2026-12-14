@@ -22,7 +22,7 @@ TrkPatRec : {
 TrkPatDiag : {
   TCD : {
       module_type            : TimeClusterDumper
-      TimeClusterCollection  : "TimeClusterFinderDe"
+      TimeClusterCollection  : "TimeClusterFinder"
       ComboHitCollection     : "flagPH"
       MCCollection           : "compressDigiMCs"
       HitSelectionBits       : ["EnergySelection","TimeSelection","RadiusSelection"]
@@ -71,112 +71,52 @@ TrkPatRec : { @table::TrkPatRec
       PeakWidth              : 1
    }
 
-   # time clustering is the 1st stage of track finding
-   TimeAndPhiClusterFinder : {
-      module_type            : TimeAndPhiClusterFinder
-      ComboHitCollection     : "flagPH"
-      CaloClusterCollection  : "CaloClusterMaker"
-      HitSelectionBits       : ["EnergySelection","TimeSelection","RadiusSelection"]
-      HitBackgroundBits      : [ @sequence::TrkPatRec.PatRecBackground ]
-      MVATime                : { MVAWeights : "Offline/TrkPatRec/data/TimePhiCluster.weights.xml" }
-      TestFlag               : true
-      UseCaloCluster         : true
-      CaloClusterMinE        : 30.0
-      CaloClusterWeight      : 10.0
-      AlgoAssignHits         : 1
-      MinNSHits              : 15
-      Tbin                   : 15.0
-      MinTimeYbin            : 6
-      MaxTimeDT              : 35.0
-      FilterMVA              : true
-      MinHitSelect           : 50
-      MinCutMVA              : 0.1
-      SplitPhi               : true
-      RequirePhi             : true
-      MaxDeltaPhi            : 0.3
-      MaxNdiff               : 1
-      Diag                   : 0
-
-      DiagPlugin : {
-         tool_type             : "TimeAndPhiClusterFinderDiag"
-         MCDiag                : true
-         StrawDigiMCCollection : "compressDigiMCs"
-      }
-   }
-
    RobustMultiHelixFinder : {
-      module_type   : RobustMultiHelixFinder
-      ComboHitCollection      : "flagPH"
-      TimeClusterCollection   : "TimeClusterFinder"
-      Helicities              : [-1,1]
-      MinDRCircle             : 40
-      MinRadCircle            : 150
-      MaxRadCircle            : 350
-      MinDXY2Circle           : 1600
-      ClusteringPhiBin        : 0.1
-      ClusteringMinBin        : 30
-      TargetCon               : false
-      TargetRadius            : 150
-      MinDPDZSlope            : 150
-      MaxDPDZSlope            : 350
-      DPDZStep                : 25
-      MaxDPhiHelInit          : 1.0
-      MaxDPhiHelFit           : 0.7
-      MaxDTHelFit             : 25
-      CaloClusterMinE         : 30
-      CaloClusterWeight       : 5
-      MaxChi2Hit              : 50
-      MinDZTrk                : 1500
-      FitCircleStrategy       : "ChiSquared"
-      MinStrawHits            : 10
-      NMaxTrkIter             : 3
-      DiagLevel               : 1
-
-      DiagPlugin : {
-         tool_type             : "RobustMultiHelixFinderDiag"
-         MCDiag                : true
-         StrawDigiMCCollection : "compressDigiMCs"
-      }
-
-      maxEDepAvg              : 0
-      #@local::TrkReco.HelixFinderParams.maxEDepAvg
-   }
-
-   RobustMultiHelixFinder2 : {
       module_type             : RobustMultiHelixFinder
       ComboHitCollection      : "flagPH"
-      TimeClusterCollection   : "TimeAndPhiClusterFinder"
       CaloClusterCollection   : "CaloClusterMaker"
       Helicities              : [-1,1]
-      MaxEdepHit              : 10.0035
-      MinHitStride            : 30
-      MinRadCircle            : 150
-      MaxRadCircle            : 350
-      MinDZCircle             : 100
-      MinDXY2Circle           : 1000
-      MaxDXY2Circle           : 1.6e6
-      MaxDRCircle             : 30
-      ResCRad                 : 0.02
-      ResCPerp                : 0.2
-      MaxDphi                 : 0.5
-      MaxDphiC                : 1.5
-      MinDZTrk                : 1500
-      MaxDZGap                : 1500
-      SelHitRatio             : 0.7
-      MinDpdz                 : 0.002
-      MaxDpdz                 : 0.03
-      MaxChi2Filter           : 1.5
-      MaxChi2Recover          : 3.0
-      MinStrawHits            : 15
-      MinnTotHits             : 20
-      CaloClusterMinE         : 30
-      CaloClusterWeight       : 5
-      CaloClustermaxDT        : 30
-      CaloClusterXYerr        : 50
-      CaloClusterChi2         : 3
-      CaloClusterRmin         : 380
-      NMaxTrkIter             : 3
       DiagLevel               : 0
+
+      # ---- sliding time windows
+      SelectionBits           : [ "EnergySelection", "TimeSelection", "RadiusSelection" ]
+      BackgroundBits          : [ @sequence::TrkPatRec.PatRecBackground ]
+      WindowWidth             : 40.0
+      WindowStride            : 10.0
+      NMaxTrkIter             : 3
+
+      # ---- seeds
+      MinRadCircle            : 150.0
+      MaxRadCircle            : 350.0
+      MinDZCircle             : 100.0
+      MinDXY2Circle           : 1000.0
+      MinDpdz                 : 0.001
+      MaxDpdz                 : 0.01
+      SeedBudget              : 250
+
+      # ---- candidate
+      MaxDRCircle             : 100.0
+      MaxDphi                 : 0.7
+      SelHitRatio             : 0.65
+      ResCRad                 : 0.05
+      ResCPerp                : 0.05
+      TerrAdd                 : 5.0
+      MaxChi2Recover          : 6.0
+      MaxChi2Remove           : 6.0
+      MinComboHits            : 8
+      MaxChi2Trans            : 1.0
+      MinStrawHits            : 10
+      MinnTotHits             : 13
+      ThresholdDir            : 3
+
+      # ---- calorimeter
+      CaloClusterMinE         : 20.0
+      CaloClusterWeight       : 8
+      CaloClustermaxDT        : 40.0
+      CaloClusterChi2         : 9.0
+      CaloClusterXYerr        : 55.0
+      CaloClusterRmin         : 380.0
+      CaloClusterRefN         : 25.0
 
       DiagPlugin : {
          tool_type             : "RobustMultiHelixFinderDiag"
@@ -185,6 +125,7 @@ TrkPatRec : { @table::TrkPatRec
       }
 
    }
+
 
    # helix finding.  Search for both helicities
    RobustHelixFinder : {
@@ -198,6 +139,7 @@ TrkPatRec : { @table::TrkPatRec
          tool_type                    : "RobustHelixFinderDiag"
          mcTruth                      : 0
       }
+
       TimeClusterCollection : "TimeClusterFinder"
       T0Calculator : {@table::TrkPatRec.TimeCalculator}
       HelixFitter : @local::TrkReco.RobustHelixFit
@@ -242,7 +184,6 @@ TrkPatRec : { @table::TrkPatRec
 TrkPatRec : { @table::TrkPatRec
    # specific time cluster finders for different particle hypotheses.  The redundant Calo time offset should come from conditions FIXME!
    # note these are helicity-independent
-   # NOt needed anymore for TimeAndPhiClusterFinder
    TimeClusterFinderDe : {
       @table::TrkPatRec.TimeClusterFinder
       AveragePitch : 0.63 # signed
@@ -319,30 +260,10 @@ TrkPatRec : { @table::TrkPatRec
       @table::TrkPatRec.RobustHelixFinder
       TimeClusterCollection  : "TimeClusterFinderUpi"
    }
+
 #  MPR
-   MultiHelixFinderDe : {
-      @table::TrkPatRec.RobustMultiHelixFinder2
-      TimeClusterCollection  : "TimeAndPhiClusterFinder"
-   }
-   MultiHelixFinderUe : {
+   MultiHelixFinder : {
       @table::TrkPatRec.RobustMultiHelixFinder
-      TimeClusterCollection  : "TimeClusterFinderUe"
-   }
-   MultiHelixFinderDmu : {
-      @table::TrkPatRec.RobustMultiHelixFinder
-      TimeClusterCollection  : "TimeClusterFinderDmu"
-   }
-   MultiHelixFinderUmu : {
-      @table::TrkPatRec.RobustMultiHelixFinder
-      TimeClusterCollection  : "TimeClusterFinderUmu"
-   }
-   MultiHelixFinderDpi : {
-      @table::TrkPatRec.RobustMultiHelixFinder
-      TimeClusterCollection  : "TimeClusterFinderDpi"
-   }
-   MultiHelixFinderUpi : {
-      @table::TrkPatRec.RobustMultiHelixFinder
-      TimeClusterCollection  : "TimeClusterFinderUpi"
    }
 }
 
@@ -350,7 +271,6 @@ TrkPatRec : { @table::TrkPatRec
 TrkPatRec : { @table::TrkPatRec
    producers : {
 # TPR
-      TimeAndPhiClusterFinder   : { @table::TrkPatRec.TimeAndPhiClusterFinder}
       TimeClusterFinderDe   : { @table::TrkPatRec.TimeClusterFinderDe}
       TimeClusterFinderDmu  : { @table::TrkPatRec.TimeClusterFinderDmu}
       TimeClusterFinderDpi  : { @table::TrkPatRec.TimeClusterFinderDpi}
@@ -364,12 +284,7 @@ TrkPatRec : { @table::TrkPatRec
       HelixFinderUmu        : { @table::TrkPatRec.RobustHelixFinderUmu}
       HelixFinderUpi        : { @table::TrkPatRec.RobustHelixFinderUpi}
 # MPR
-      MultiHelixFinderDe         : { @table::TrkPatRec.MultiHelixFinderDe}
-      MultiHelixFinderDmu        : { @table::TrkPatRec.MultiHelixFinderDmu}
-      MultiHelixFinderDpi        : { @table::TrkPatRec.MultiHelixFinderDpi}
-      MultiHelixFinderUe         : { @table::TrkPatRec.MultiHelixFinderUe}
-      MultiHelixFinderUmu        : { @table::TrkPatRec.MultiHelixFinderUmu}
-      MultiHelixFinderUpi        : { @table::TrkPatRec.MultiHelixFinderUpi}
+      MultiHelixFinder      : { @table::TrkPatRec.RobustMultiHelixFinder}
 
    }
 }
