@@ -11,10 +11,9 @@
 //      point of the seed: circles through every pair of hits of the pool and the cluster. The triplet search runs only if no cluster seed
 //      gives an acceptable candidate.
 //   3. Candidate (one per seed). Hits within MaxDRCircle of the circle, cleaning of the hits that disagree with the phi(z) line of the
-//      seed (SelHitRatio), weighted helix fit, recovery of the compatible hits of the pool (MaxChi2Recover), cut on the chi2 across the
-//      wire (MaxChi2Trans), time fit t(z), calorimeter association. A candidate is acceptable (enoughHits) with at least MinStrawHits straw
-//      hits (the calorimeter bonus does not replace them), MinComboHits ComboHits and MinnTotHits straw hits + calorimeter weight; the
-//      test is repeated after each step that changes the hits. The acceptable candidate with most hits (straw hits + CaloClusterWeight if
+//      seed (SelHitRatio), weighted helix fit, recovery of the compatible hits of the pool (MaxChi2Recover), time fit t(z), calorimeter association. A candidate is acceptable (enoughHits) with at least MinComboHits ComboHits
+//      (each holds at least one straw hit, so the calorimeter bonus cannot replace them) and MinnTotHits straw hits + calorimeter weight;
+//      the test is repeated after each step that changes the hits. The acceptable candidate with most hits (straw hits + CaloClusterWeight if
 //      a calorimeter cluster is associated) wins.
 //   4. Final fit. The parameters of the winner are refitted with the weighted helix fit.
 //
@@ -51,8 +50,6 @@
 #include "Offline/Mu2eUtilities/inc/polySinCos.hh"
 #include "Offline/TrkPatRec/inc/RobustMultiHelixFinder_types.hh"
 
-#include "Offline/Mu2eUtilities/inc/HelixTool.hh"
-#include "Offline/TrackerGeom/inc/Tracker.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -61,7 +58,6 @@
 #include <map>
 #include <memory>
 #include <numeric>
-#include <set>
 #include <stdint.h>
 #include <vector>
 
@@ -72,6 +68,7 @@ namespace {
   constexpr unsigned NO_CALO    = std::numeric_limits<unsigned int>::max();
   constexpr unsigned kFitIter   = 3;        // Gauss-Newton steps of the helix fit
   constexpr float    kTwoPi     = 6.2831f;
+  constexpr float    kHugeChi2  = 1e30f;      // chi2 of a hit that fails the gate of hitChi2
 
 
   // ------------------------------------------------------------------
@@ -95,7 +92,7 @@ namespace {
   // ------------------------------------------------------------------
   // Flat copy of the ComboHit fields of a pool (structure of arrays), reused between candidates and events
   struct HitFlat {
-    std::vector<float>    x, y, z, t, werr, terr, vdx, vdy, phiC, twei;   // (vdx,vdy): wire direction; terr includes TerrAdd; twei: 1/time variance
+    std::vector<float>    x, y, z, t, werr, terr, vdx, vdy, phiC, twei;   // (vdx,vdy): wire direction; twei: 1/time variance
     std::vector<unsigned> uid, nsh;                                       // unique panel, number of straw hits
 
     size_t size() const {return x.size();}
@@ -120,13 +117,13 @@ namespace {
       hits_.clear();
       nStrawHits_ = 0;
       x_ = y_ = r_ = dpdz_ = phi0_ = 0.0f;
-      chisq_   = chisqTr_ = 9999.0f;
+      chisq_   = 9999.0f;
       time_    = TimeFit();
       caloIdx_ = NO_CALO;
     }
 
     unsigned            nStrawHits_ = 0, ccWeight_, caloIdx_ = NO_CALO;
-    float               x_ = 0, y_ = 0, r_ = 0, dpdz_ = 0, phi0_ = 0, chisq_ = 9999.0f, chisqTr_ = 9999.0f;
+    float               x_ = 0, y_ = 0, r_ = 0, dpdz_ = 0, phi0_ = 0, chisq_ = 9999.0f;
     TimeFit             time_;
     std::vector<size_t> hits_;
   };
@@ -148,71 +145,6 @@ namespace {
 
 
 namespace mu2e {
-
-  namespace {
-
-    // chi2 of a hit against a helix
-    struct HitChi2 {
-      float wire = 0;
-      float trans = 0;
-      float total() const {return wire + trans;}
-    };
-
-    // chi2 of the hits of a HitFlat against a helix
-    class HelixChi2 {
-      public:
-        HelixChi2(const CandHelix& h, float resCRad, float resCPerp) : cx_(h.x_), cy_(h.y_), r_(h.r_), dpdz_(h.dpdz_), phi0_(h.phi0_) {
-          const float cradres = resCRad*h.r_, cperpres = resCPerp*h.r_;
-          crad2_  = cradres*cradres;
-          cperp2_ = cperpres*cperpres;
-          maxC2_  = std::max(crad2_, cperp2_);
-        }
-
-        // If chiCut > 0, a hit that cannot reach chi2 <= chiCut gets a huge value without evaluating sin/cos (the gate is exact:
-        // chi2 >= (|hit-centre|-r)^2 / (max(werr^2,terr^2) + max(crad2,cperp2))).
-        HitChi2 operator()(const HitFlat& h, size_t k, float chiCut = 0.0f) const
-        {
-          const float dx = h.x[k] - cx_;
-          const float dy = h.y[k] - cy_;
-          const float r2 = dx*dx + dy*dy;
-          const float werr = h.werr[k], terr = h.terr[k];
-
-          if (chiCut > 0.0f) {
-            const float dd  = std::sqrt(r2) - r_;
-            const float bnd = (std::max(werr*werr, terr*terr) + maxC2_)*1.01f;
-            if (dd*dd > chiCut*bnd) return {kHugeChi2, 0.0f};
-          }
-
-          const float vdx  = h.vdx[k], vdy = h.vdy[k];
-          const float cdd2 =  dx*vdx + dy*vdy;
-          const float cpd2 = -dy*vdx + dx*vdy;
-
-          float s, c;
-          polySinCos(h.z[k]*dpdz_ + phi0_, s, c);
-
-          const float dhx    = dx - r_*c;
-          const float dhy    = dy - r_*s;
-          const float dwire  =  vdx*dhx + vdy*dhy;
-          const float dtrans = -vdy*dhx + vdx*dhy;
-
-          const float r2inv  = 1.0f / r2;
-          const float wres2  = werr*werr + (crad2_*cdd2*cdd2 + cperp2_*cpd2*cpd2)*r2inv;
-          const float tres2  = terr*terr + (crad2_*cpd2*cpd2 + cperp2_*cdd2*cdd2)*r2inv;
-          return {dwire*dwire/wres2, dtrans*dtrans/tres2};
-        }
-
-      private:
-        static constexpr float kHugeChi2 = 1e30f;
-        float cx_, cy_, r_, dpdz_, phi0_, crad2_, cperp2_, maxC2_;
-    };
-
-    // helicity = sign of dphi/dz
-    Helicity helicityOf(const CandHelix& h) {return h.dpdz_ > 0 ? Helicity::poshel : Helicity::neghel;}
-
-  }
-
-
-
 
   class RobustMultiHelixFinder : public art::EDProducer
   {
@@ -254,13 +186,10 @@ namespace mu2e {
         fhicl::Atom<float>           selHitRatio           {Name("SelHitRatio"),            Comment("Minimum ratio of hits kept by the phi-z cleaning to hits within MaxDRCircle")};
         fhicl::Atom<float>           resCRad               {Name("ResCRad"),                Comment("Relative radial uncertainty of the helix in the chi2 (x radius)")};
         fhicl::Atom<float>           resCPerp              {Name("ResCPerp"),               Comment("Relative perpendicular uncertainty of the helix in the chi2 (x radius)")};
-        fhicl::Atom<float>           terrAdd               {Name("TerrAdd"),                Comment("Extra precise-direction hit error added in quadrature, in the chi2 and in the helix fit [mm]")};
         fhicl::Atom<float>           maxChi2Recover        {Name("MaxChi2Recover"),         Comment("Maximum chi2 to recover a hit of the pool")};
-        fhicl::Atom<unsigned>        minComboHits          {Name("MinComboHits"),           Comment("Minimum number of ComboHits of a helix")};
-        fhicl::Atom<float>           maxChi2Trans          {Name("MaxChi2Trans"),           Comment("Maximum mean chi2 per straw hit of the residual across the wire")};
         fhicl::Atom<float>           maxChi2Remove         {Name("MaxChi2Remove"),          Comment("Maximum chi2 of a hit in an helix to be removed from all windows")};
+        fhicl::Atom<unsigned>        minComboHits          {Name("MinComboHits"),           Comment("Minimum number of ComboHits of a helix")};
         fhicl::Atom<unsigned>        minnTotHits           {Name("MinnTotHits"),            Comment("Minimum number of straw hits + calorimeter weight of a candidate")};
-        fhicl::Atom<unsigned>        minStrawHits          {Name("MinStrawHits"),           Comment("Minimum number of straw hits of a candidate")};
         fhicl::Atom<float>           thresholdDir          {Name("ThresholdDir"),           Comment("Minimum significance of the flight direction z-t fit to determine the helix direction")};
 
         // ---- calorimeter
@@ -305,12 +234,14 @@ namespace mu2e {
       bool      fitHelixGN            (const HitFlat& hitsf, CandHelix& helix) const;
       void      fitTimeZ              (const HitFlat& hitsf, CandHelix& helix) const;
       void      checkCaloHitChi2      (const CaloCluHits& caloHits, CandHelix& helix) const;
+      float     hitChi2               (const HitFlat& hitsf, size_t k, const CandHelix& helix, float crad2, float cperp2, float chiCut) const;
       void      chi2Helix             (const HitFlat& hitsf, const CandHelix& helix, float chiCut, std::vector<float>& chisqvec) const;
-      HitChi2   helixChi2             (const HitFlat& hitsf, const CandHelix& helix) const;
+      float     helixChi2             (const HitFlat& hitsf, const CandHelix& helix) const;
       HelixSeed makeSeed              (const CandHelix& helix, const ComboHitCollection& chcol, const art::Ptr<TimeCluster>& tcPtr) const;
       bool      pitchOK               (float dpdz) const {return std::fabs(dpdz) >= minDpdz_ && std::fabs(dpdz) <= maxDpdz_;}
-      bool      enoughHits            (unsigned nStrawHits, unsigned nComboHits) const {return nStrawHits >= minStrawHits_ && nComboHits >= minComboHits_;}
-      bool      enoughHits            (const CandHelix& h) const {return enoughHits(h.nStrawHits_, h.nComboHits()) && h.nhitsTot() >= minnTotHits_;}
+      bool      enoughHits            (size_t nComboHits) const {return nComboHits >= minComboHits_;}
+      bool      enoughHits            (const CandHelix& h) const {return enoughHits(h.nComboHits()) && h.nhitsTot() >= minnTotHits_;}
+      Helicity  helicityOf            (const CandHelix& h) const {return h.dpdz_ > 0 ? Helicity::poshel : Helicity::neghel;}
 
       // diagnostics
       void      printHelix            (const HelixSeed& helix);
@@ -324,8 +255,8 @@ namespace mu2e {
       float                               minDZCircle_, minDXY2Circle_, maxDXY2Circle_;
       float                               minDpdz_, maxDpdz_, seedBudget_;
       float                               maxDRCircle_, maxDphi_, selHitRatio_;
-      float                               resCRad_, resCPerp_, terrAdd2_, maxChi2Recover_, maxChi2Remove_, maxChi2Trans_;
-      unsigned                            minComboHits_, minStrawHits_, minnTotHits_, nMaxTrkIter_;
+      float                               resCRad_, resCPerp_, maxChi2Recover_, maxChi2Remove_;
+      unsigned                            minComboHits_, minnTotHits_, nMaxTrkIter_;
       float                               thresholdDir_;
       float                               ccMinEnergy_, ccmaxDT_, ccmaxChi2_;
       float                               ccXYerr_, ccRmin2_, ccRefN_;
@@ -375,12 +306,9 @@ namespace mu2e {
     selHitRatio_      (config().selHitRatio()),
     resCRad_          (config().resCRad()),
     resCPerp_         (config().resCPerp()),
-    terrAdd2_         (config().terrAdd()*config().terrAdd()),
     maxChi2Recover_   (config().maxChi2Recover()),
     maxChi2Remove_    (config().maxChi2Remove()),
-    maxChi2Trans_     (config().maxChi2Trans()),
     minComboHits_     (config().minComboHits()),
-    minStrawHits_     (config().minStrawHits()),
     minnTotHits_      (config().minnTotHits()),
     nMaxTrkIter_      (config().nMaxTrkIter()),
     thresholdDir_     (config().thresholdDir()),
@@ -554,7 +482,7 @@ namespace mu2e {
         sw += h.nsh;
         st += h.nsh*h.t;
       }
-      if (winPool_.empty() || !enoughHits(sw, winPool_.size())) continue;
+      if (winPool_.empty() || !enoughHits(winPool_.size())) continue;
 
       std::sort(winPool_.begin(), winPool_.end(), [](const WinHit& a, const WinHit& b) {
         return a.uid < b.uid || (a.uid == b.uid && a.idx < b.idx);});
@@ -576,7 +504,7 @@ namespace mu2e {
     {
       const unsigned strawHitsToGo = std::accumulate(pool.begin(), pool.end(), 0u,
                                      [&](unsigned acc, auto ich){return acc + chcol[ich].nStrawHits();});
-      if (!enoughHits(strawHitsToGo, pool.size())) break;
+      if (!enoughHits(pool.size())) break;
 
       const CandHelix best = findHelixCandidate(chcol, pool, caloHits_);
       if (best.hits_.empty()) break;
@@ -626,7 +554,6 @@ namespace mu2e {
     hseed._helix = RobustHelix(std::sqrt(best.x_*best.x_+best.y_*best.y_), polyAtan2(best.y_,best.x_), best.r_, 1.0/best.dpdz_, best.phi0_);
     hseed._helix._helicity  = helicityOf(best);
     hseed._helix._chi2dXY   = best.chisq_;
-    hseed._helix._chi2dZPhi = best.chisqTr_;
 
     hseed._t0 = TrkT0(best.time_.t0, best.time_.t0Err);
     hseed._hhits.setParent(chcol.parent());
@@ -661,7 +588,7 @@ namespace mu2e {
       hitsf.t[n]    = ch.correctedTime();
       hitsf.twei[n] = 1.0/ch.timeVar();
       hitsf.werr[n] = ch.posRes(StrawHitPosition::wire);
-      hitsf.terr[n] = std::sqrt(te*te + terrAdd2_);
+      hitsf.terr[n] = std::sqrt(te*te);
       hitsf.vdx[n]  = -vdir.y();
       hitsf.vdy[n]  =  vdir.x();
       hitsf.uid[n]  = ch.strawId().uniquePanel();
@@ -750,7 +677,7 @@ namespace mu2e {
     if (best.hits_.empty()) return best;
 
     // the hits are final: refit the parameters
-    if (fitHelixGN(hitsf, best)) best.chisq_ = helixChi2(hitsf, best).total();
+    if (fitHelixGN(hitsf, best)) best.chisq_ = helixChi2(hitsf, best);
 
     for (auto& ih : best.hits_) ih = pool[ih];
     return best;
@@ -833,23 +760,19 @@ namespace mu2e {
     HitFlat& hitsf = hitsf_;
 
     assignHitsCircle(hitsf, helix, caloHits);
-    if (helix.nStrawHits_ < minStrawHits_) return false;
+    if (helix.hits_.empty()) return false;
     const unsigned nshCircle = helix.nStrawHits_;
 
     // remove the hits that disagree with the phi(z) line of the seed; too many removed: not a helix
     setPhiC(hitsf, helix);
     cleanDpdzHits(hitsf, helix);
-    if (helix.nStrawHits_ < minStrawHits_ || float(helix.nStrawHits_)/float(nshCircle) < selHitRatio_) return false;
+    if (helix.hits_.empty() || float(helix.nStrawHits_)/float(nshCircle) < selHitRatio_) return false;
 
     if (!fitHelixGN(hitsf, helix)) return false;
     helixRecoverChi2(hitsf, helix);
     if (!enoughHits(helix)) return false;
 
-    // combinations of soft tracks have a poor residual across the wire
-    const HitChi2 chi2 = helixChi2(hitsf, helix);
-    if (chi2.trans > maxChi2Trans_) return false;
-    helix.chisq_   = chi2.total();
-    helix.chisqTr_ = chi2.trans;
+    helix.chisq_ = helixChi2(hitsf, helix);
 
     fitTimeZ(hitsf, helix);
     checkCaloHitChi2(caloHits, helix);
@@ -1057,27 +980,59 @@ namespace mu2e {
   }
 
 
-  // chi2 of every hit of hitsf for the helix hypothesis (gate: see HelixChi2)
-  void RobustMultiHelixFinder::chi2Helix(const HitFlat& hitsf, const CandHelix& helix, float chiCut, std::vector<float>& chisqvec) const
+  // chi2 of hit k of hitsf against the helix: the residual along the wire plus the residual across it, each over the hit error plus the
+  // helix position error. That error is ResCRad*radius (radial) and ResCPerp*radius (perpendicular to the centre-hit direction), squared
+  // in crad2 and cperp2, and is projected on the wire and precise directions of the hit.
+  // If chiCut > 0, a hit that cannot reach chi2 <= chiCut gets a huge value without evaluating sin/cos (the gate is exact:
+  // chi2 >= (|hit-centre|-r)^2 / (max(werr^2,terr^2) + max(crad2,cperp2))).
+  float RobustMultiHelixFinder::hitChi2(const HitFlat& hitsf, size_t k, const CandHelix& helix, float crad2, float cperp2, float chiCut) const
   {
-    const HelixChi2 chi2(helix, resCRad_, resCPerp_);
-    chisqvec.resize(hitsf.size());
-    for (size_t k = 0; k < hitsf.size(); ++k) chisqvec[k] = chi2(hitsf, k, chiCut).total();
+    const float dx   = hitsf.x[k] - helix.x_;
+    const float dy   = hitsf.y[k] - helix.y_;
+    const float r2   = dx*dx + dy*dy;
+    const float werr = hitsf.werr[k], terr = hitsf.terr[k];
+
+    if (chiCut > 0.0f) {
+      const float dd  = std::sqrt(r2) - helix.r_;
+      const float bnd = (std::max(werr*werr, terr*terr) + std::max(crad2, cperp2))*1.01f;
+      if (dd*dd > chiCut*bnd) return kHugeChi2;
+    }
+
+    const float vdx  = hitsf.vdx[k], vdy = hitsf.vdy[k];
+    const float cdd2 =  dx*vdx + dy*vdy;
+    const float cpd2 = -dy*vdx + dx*vdy;
+
+    float s, c;
+    polySinCos(hitsf.z[k]*helix.dpdz_ + helix.phi0_, s, c);
+
+    const float dhx    = dx - helix.r_*c;
+    const float dhy    = dy - helix.r_*s;
+    const float dwire  =  vdx*dhx + vdy*dhy;
+    const float dtrans = -vdy*dhx + vdx*dhy;
+
+    const float r2inv  = 1.0f / r2;
+    const float wres2  = werr*werr + (crad2*cdd2*cdd2 + cperp2*cpd2*cpd2)*r2inv;
+    const float tres2  = terr*terr + (crad2*cpd2*cpd2 + cperp2*cdd2*cdd2)*r2inv;
+    return dwire*dwire/wres2 + dtrans*dtrans/tres2;
   }
 
 
-  // Mean chi2 per straw hit of the hits of the candidate: along the wire and across it
-  HitChi2 RobustMultiHelixFinder::helixChi2(const HitFlat& hitsf, const CandHelix& helix) const
+  // chi2 of every hit of hitsf for the helix hypothesis (gate: see hitChi2)
+  void RobustMultiHelixFinder::chi2Helix(const HitFlat& hitsf, const CandHelix& helix, float chiCut, std::vector<float>& chisqvec) const
   {
-    const HelixChi2 chi2(helix, resCRad_, resCPerp_);
-    HitChi2 sum;
-    for (const auto k : helix.hits_) {
-      const HitChi2 c = chi2(hitsf, k);
-      sum.wire  += c.wire *hitsf.nsh[k];
-      sum.trans += c.trans*hitsf.nsh[k];
-    }
-    const float n = std::max(helix.nStrawHits_, 1u);
-    return {sum.wire/n, sum.trans/n};
+    const float crad = resCRad_*helix.r_, cperp = resCPerp_*helix.r_;
+    chisqvec.resize(hitsf.size());
+    for (size_t k = 0; k < hitsf.size(); ++k) chisqvec[k] = hitChi2(hitsf, k, helix, crad*crad, cperp*cperp, chiCut);
+  }
+
+
+  // Mean chi2 per straw hit of the hits of the candidate
+  float RobustMultiHelixFinder::helixChi2(const HitFlat& hitsf, const CandHelix& helix) const
+  {
+    const float crad = resCRad_*helix.r_, cperp = resCPerp_*helix.r_;
+    float sum = 0;
+    for (const auto k : helix.hits_) sum += hitChi2(hitsf, k, helix, crad*crad, cperp*cperp, 0.0f)*hitsf.nsh[k];
+    return sum/std::max(helix.nStrawHits_, 1u);
   }
 
 

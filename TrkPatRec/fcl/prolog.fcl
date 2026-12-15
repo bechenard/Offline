@@ -100,12 +100,9 @@ TrkPatRec : { @table::TrkPatRec
       SelHitRatio             : 0.65
       ResCRad                 : 0.05
       ResCPerp                : 0.05
-      TerrAdd                 : 5.0
       MaxChi2Recover          : 6.0
       MaxChi2Remove           : 6.0
       MinComboHits            : 8
-      MaxChi2Trans            : 1.0
-      MinStrawHits            : 10
       MinnTotHits             : 13
       ThresholdDir            : 3
 
